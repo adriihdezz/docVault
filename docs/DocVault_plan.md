@@ -93,12 +93,15 @@ DocVault/
 │   ├── patient.py
 │   └── pharmacist.py
 │
-├── tests/                # Pruebas unitarias y negativas
-│   ├── test_crypto.py
-│   └── test_tampering.py # Modificación de firmas, MACs y tags
+├── tests/                # Pruebas unitarias y negativas (una por módulo de crypto_core)
+│   ├── test_symmetric.py    # AES-GCM: roundtrip + mutaciones (ciphertext, tag, nonce, AAD, clave incorrecta)
+│   ├── test_asymmetric.py   # ECDSA/ECDH: firma alterada, certificado inválido, clave incorrecta
+│   └── test_hashing.py      # KDF / HMAC: sal distinta, log alterado, comparación en tiempo constante
 │
 └── docs/                 # Memoria, diagramas, justificación de algoritmos
 ```
+
+**Organización de los tests (decisión):** un archivo de tests por módulo de `crypto_core` (`test_symmetric.py`, `test_asymmetric.py`, `test_hashing.py`), en vez de la agrupación temática positiva/negativa original (`test_crypto.py` + `test_tampering.py`). Motivo: cuando un módulo se rompe, el archivo de pruebas que hay que mirar tiene el mismo nombre y vive a la misma distancia. La separación positivo/negativo se mantiene dentro de cada archivo mediante clases (`TestCifrado` / `TestIntegridad`). Convención de nombres para que `unittest discover` los encuentre: archivo `test_<modulo>.py`, método `test_<escenario>`.
 
 **Regla de dependencias:** `crypto_core` no importa nada de `server` ni de `client`. Las capas superiores dependen de `crypto_core`, nunca al revés. Esto permite probar la criptografía de forma aislada.
 
