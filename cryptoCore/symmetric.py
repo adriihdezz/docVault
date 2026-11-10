@@ -30,42 +30,14 @@ def decrypt(
     return aes.decrypt(nonce, ciphertext + tag, aad)
 
 
-def generate_public_private_key() -> tuple[
-    ec.EllipticCurvePrivateKey, ec.EllipticCurvePublicKey
-]:
-    # Genero la clave privada
-    private_key: ec.EllipticCurvePrivateKey = ec.generate_private_key(ec.SECP256R1())
-
-    # Genero la clave publica
-    public_key: ec.EllipticCurvePublicKey = private_key.public_key()
-
-    return (private_key, public_key)
-
-
-def calculate_hash(message_str: str) -> bytes:
-    # Paso el mensaje a bytes
-    message = message_str.encode()
-
+def calculate_hash(message: bytes) -> bytes:
     # Genero el contexto para calcular el hash con SHA256
     context = hashes.Hash(hashes.SHA256())
 
-    # Meto el mensaje el la funcion hash
+    # Meto el mensaje en la funcion hash
     context.update(message)
 
-    # Obtengo el resultado
+    # Obtengo el hash del mensaje
     message_hash = context.finalize()
 
     return message_hash
-
-
-def sign(message: str):
-
-    pass
-
-
-def check_sign():
-    pass
-
-
-if __name__ == "__main__":
-    pass
