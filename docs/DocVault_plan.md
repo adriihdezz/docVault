@@ -18,6 +18,7 @@ Sistema de gestión de historiales médicos y recetas electrónicas con criptogr
 | 8 | Almacenamiento de claves privadas | Decidida | PKCS#8 cifrado con AES-256-GCM propio + KEK derivada de la contraseña maestra con Argon2id |
 | 9 | Base de datos | Decidida | SQLite (stdlib `sqlite3`) |
 | 10 | Control de acceso | Decidida | Verificación de identidad y propiedad en el servidor, nunca en el cliente |
+| 11 | Quién cifra y quién verifica | Decidida | E2E: cifrado y firma en los extremos; verificación de recetas en el punto de uso (paciente y farmacéutico, con certificados de la CA). El servidor es almacén ciego: solo verifica la integridad de su propio dominio (HMAC de logs y metadatos) |
 
 Sobre las librerías: el enunciado (`PRACTICA_FINAL.md`) no prohíbe ninguna dependencia; su objetivo declarado es "aprender a utilizar librerías criptográficas". Se usa `cryptography` para los primitivos pesados (AES-GCM, ECDSA, ECDH). HMAC y, si se añade, TOTP se implementan a mano sobre `hashlib`, porque son sencillos, seguros de implementar sin error y didácticamente valiosos. Todas las dependencias se declaran con versión en la memoria.
 
@@ -69,6 +70,25 @@ Cada algoritmo se elige para cubrir un requisito concreto. Estas justificaciones
   5. Envía la clave pública efímera, el nonce, el ciphertext y el tag.
 - **Orden firma-cifrado (decidido): firmar y luego cifrar.** El médico firma primero el JSON canónico y el ciphertext del híbrido incluye la firma dentro del payload cifrado. Así la receta es confidencial frente al servidor (resuelve la observación de la sección 6) y quien descifra obtiene la firma verificable. El farmacéutico verifica la firma con el certificado del médico presentándole el contenido ya descifrado.
 - **Justificación:** el paciente descifra con su clave privada ECDH. La clave efímera aporta secreto hacia delante. Frente a RSA-OAEP: una sola familia de curvas en todo el sistema (coherencia con las firmas), claves y textos más pequeños, y no introduce una segunda librería/temática en la memoria.
+
+### 1.6 Arquitectura de confianza: quién cifra, quién verifica (decisión 11)
+
+**Decisión:** cifrado extremo a extremo. Cifrado y firma ocurren en los extremos (médico/paciente) con claves que nunca salen de ellos. La verificación de las recetas se hace en el **punto de uso** — el paciente al recibirla y el farmacéutico al dispensarla, ambos con el certificado del médico emitido por la CA. El servidor es un **almacén ciego**: almacena ciphertexts, nonces, tags y claves públicas, y solo verifica la integridad de su propio dominio (HMAC de logs y metadatos, sección 1.4). Nunca verifica firmas de recetas porque arquitectónicamente no puede verlas: la firma viaja dentro del payload cifrado (sección 1.5).
+
+Reparto de la verificación:
+
+| Quién | Cuándo | Qué verifica | Con qué |
+|---|---|---|---|
+| Paciente (cliente) | al recibir/descifrar la receta | firma del médico, automática y con log | certificado del médico (vía CA) |
+| Farmacéutico (cliente) | al dispensar | firma del médico, mismo código | certificado del médico (vía CA) |
+| Servidor | siempre que toca datos de recetas | solo integridad de sus metadatos: HMAC de logs, IDs encadenados | clave HMAC derivada (sección 1.4) |
+| Servidor | nunca | contenido o firma de la receta | — no puede, por diseño |
+
+El veredicto de verificación se registra en el log encadenado vía petición del cliente: el servidor firma con HMAC el evento *(quién verificó, cuándo, resultado)* sin conocer el contenido verificado.
+
+**Por qué no delegar cifrado ni verificación en el servidor:** la verificación solo vale lo que vale quien la hace. Si el servidor cifrase, tendría las claves y su hackeo expondría la confidencialidad de todo. Si además fuese el árbitro de la validez ("esto es válido"), un atacante que lo controle no necesitaría falsificar ni un solo tag o firma: le bastaría con anunciar "verificado OK" sobre cualquier dato alterado, porque la decisión habría dejado de ser criptográfica. Por eso el punto de verificación debe ser uno que el atacante no controla: con E2E, un servidor comprometido puede alterar o borrar datos (denegación de servicio), pero no puede fabricar un ciphertext o una firma que pasen la comprobación local de los extremos. En una frase para la defensa: *confiamos en el servidor para la disponibilidad, no para la confidencialidad ni la autenticidad*.
+
+**Limitación conocida (documentar en la memoria, sección 6):** la cadena de HMAC de logs detecta manipulaciones parciales (borrados e inserciones), pero no un reescrito *completo* por un atacante que haya robado la clave HMAC del servidor: podría recalcular toda la cadena. Los sistemas reales lo mitigan con envío del log a un custodio externo (append-only, off-site); DocVault no llega a ese punto y se declara como limitación del modelo de confianza local.
 
 ---
 
@@ -167,6 +187,8 @@ Estas son advertencias que conviene resolver antes de empezar a programar, porqu
 - **Clave HMAC.** RESUELTO: derivada del secreto maestro con HKDF y `info="log-hmac"` (sección 1.4), lo que cumple la separación sin multiplicar secretos.
 - **Simulación de la CA.** Si la CA firma certificados con una clave guardada en el mismo sitio que el servidor, la simulación es válida para la práctica pero no debe presentarse como infraestructura real en la memoria.
 - **Memoria de la clave privada.** Python no permite borrar de forma fiable los bytes de memoria. Conviene documentarlo como limitación del lenguaje y no afirmar que la clave queda borrada de RAM.
+- **Verificación voluntaria en el punto de uso.** La decisión 1.6 delega la verificación en los clientes (paciente, farmacéutico). Si un cliente malicioso u operativo descuidado no verifica, no hay nada que le obligue. En producción esto se resuelve con auditoría externa; en la práctica es una limitación aceptada del modelo de confianza local y se declara como tal.
+
 
 ---
 
