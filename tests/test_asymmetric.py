@@ -3,7 +3,7 @@ from cryptography.hazmat.primitives.asymmetric import ec
 from crypto_core.asymmetric import generate_public_private_key, sign, check_sign
 
 
-# Lo pruebo asi pyton3 -m unittest tests.asymmetric -v
+# Lo pruebo asi python3 -m unittest tests_asymmetric -v
 class TestECDSA(unittest.TestCase):
     def setUp(self):
         # Se ejecuta antes de cada test: prepara datos comunes
