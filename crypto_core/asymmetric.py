@@ -1,11 +1,10 @@
-from cryptography.hazmat.bindings._rust import Encoding
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.exceptions import InvalidSignature
-from cryptography.hazmat.primitives.serialization import PublicFormat
+from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 
 
-def generate_public_private_key() -> tuple[
+def generate_private_public_key() -> tuple[
     ec.EllipticCurvePrivateKey, ec.EllipticCurvePublicKey
 ]:
     # Genero la clave privada
