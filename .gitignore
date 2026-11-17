@@ -4,3 +4,17 @@ venv/
 __pycache__/
 *.py[cod]
 .pytest_cache/
+
+# Datos y claves: nunca al repositorio
+*.db
+*.sqlite3
+*.pem
+*.key
+*.csr
+client/trust/*
+!client/trust/.gitkeep
+server/trust/*
+!server/trust/.gitkeep
+server/data/
+ca/data/
+client/data/
