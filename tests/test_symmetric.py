@@ -1,10 +1,9 @@
-"""Tests de crypto_core/symmetric.py (AES-256-GCM).
-
-Ejecutar desde la raíz del repositorio: python -m unittest discover tests -v
-"""
+"""Tests de crypto_core/symmetric.py (AES-256-GCM)"""
 
 import unittest
+
 from cryptography.exceptions import InvalidTag
+
 from crypto_core import symmetric
 
 
@@ -13,7 +12,7 @@ class TestCifrado(unittest.TestCase):
 
     def setUp(self):
         """Se ejecuta antes de CADA test: estado fresco en cada uno."""
-        self.clave = symmetric.generarClave()
+        self.clave = symmetric.generate_key()
         self.texto = b"Esto es una prueba para comprobar que todo funciona :)"
         self.aad = b"y esto son los datos asociados"
 
@@ -43,7 +42,7 @@ class TestIntegridad(unittest.TestCase):
     """Camino negativo: todo lo que se manipule debe rechazarse con InvalidTag."""
 
     def setUp(self):
-        self.clave = symmetric.generarClave()
+        self.clave = symmetric.generate_key()
         self.texto = b"Hola buenas tardes"
         self.aad = b"esto son los datos asociados"
         self.resultado = symmetric.encrypt(self.clave, self.texto, self.aad)
@@ -104,7 +103,7 @@ class TestIntegridad(unittest.TestCase):
 
     def test_clave_incorrecta(self):
         """Una clave válida pero distinta también debe dar InvalidTag (no basura)."""
-        otra_clave = symmetric.generarClave()
+        otra_clave = symmetric.generate_key()
         with self.assertRaises(InvalidTag):
             symmetric.decrypt(
                 otra_clave,
