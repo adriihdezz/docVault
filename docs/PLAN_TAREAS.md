@@ -59,8 +59,7 @@ Tres reglas:
 *Qué hay que hacer en el código.* En `crypto_core/hashing.py`:
 - `generate_salt(length=16) -> bytes`, con `secrets.token_bytes`.
 - `derive_key_from_password(password: str, salt: bytes, length=32, iterations=3, memory_cost=65536, lanes=4) -> bytes`, con `Argon2id` de `cryptography.hazmat.primitives.kdf.argon2` (`memory_cost` va en KiB: 65536 = 64 MiB).
-- `hash_password(password, salt, **params) -> bytes`, que llama a la anterior.
-- `verify_password(password, salt, expected_hash, **params) -> bool`, con `hmac.compare_digest`.
+- `verify_password(password, salt, expected_hash, **params) -> bool`, con el `verify` de Argon2id, que compara en tiempo constante y lanza `InvalidKey` si no coincide.
 
 En `tests/test_hashing.py` (con parámetros bajos, por ejemplo `memory_cost=1024`, `iterations=1`): la misma contraseña verifica, una contraseña distinta no, la misma contraseña con otra sal da otro hash y dos llamadas a `generate_salt` dan sales distintas.
 
@@ -366,7 +365,7 @@ En `tests/test_db.py`, con `":memory:"`: alta y lectura de cada tabla; `username
 *Qué hay que implementar.* El paciente se registra solo y se comprueba en el servidor la política de contraseñas. En el login, si algo falla, el error es siempre el mismo ("usuario o contraseña incorrectos"), para no revelar si el usuario existe. Tras 5 fallos la cuenta se bloquea 5 minutos; al acabar el bloqueo o con un login correcto, los intentos vuelven a cero.
 
 *Qué hay que hacer en el código.* En `server/server.py`:
-- `handle_registro(state, session, datos)`: `check_username`, `check_password_policy`, usuario no existente, `generate_salt`, `hash_password` y `create_user` con rol `paciente`.
+- `handle_registro(state, session, datos)`: `check_username`, `check_password_policy`, usuario no existente, `generate_salt`, `derive_key_from_password` y `create_user` con rol `paciente`.
 - `handle_login(state, session, datos)`: comprueba el bloqueo y lo reinicia si ya pasó; `verify_password`; actualiza `intentos` y `bloqueado_hasta`; si acierta, `session["usuario"]` y `session["rol"]`.
 - `handle_logout(state, session, datos)`.
 
