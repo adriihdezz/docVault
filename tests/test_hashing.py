@@ -189,9 +189,7 @@ class TestArgon2id(unittest.TestCase):
         hash_1 = hashing.derive_key_from_password(
             self.password, self.salt, **self.params
         )
-        hash_2 = hashing.derive_key_from_password(
-            "adios", self.salt, **self.params
-        )
+        hash_2 = hashing.derive_key_from_password("adios", self.salt, **self.params)
 
         self.assertNotEqual(hash_1, hash_2)
 
@@ -199,12 +197,8 @@ class TestArgon2id(unittest.TestCase):
     def test_distinta_sal_distinto_hash(self):
         salt_1 = self.salt
         salt_2 = generate_salt()
-        hash_1 = hashing.derive_key_from_password(
-            self.password, salt_1, **self.params
-        )
-        hash_2 = hashing.derive_key_from_password(
-            self.password, salt_2, **self.params
-        )
+        hash_1 = hashing.derive_key_from_password(self.password, salt_1, **self.params)
+        hash_2 = hashing.derive_key_from_password(self.password, salt_2, **self.params)
 
         self.assertNotEqual(hash_1, hash_2)
 
@@ -235,12 +229,8 @@ class TestArgon2id(unittest.TestCase):
     def test_verify_password_incorrecta(self):
         password_buena = self.password
         password_mala = "hola"
-        hash_bueno = derive_key_from_password(
-            password_buena, self.salt, **self.params
-        )
-        resultado = verify_password(
-            password_mala, self.salt, hash_bueno, **self.params
-        )
+        hash_bueno = derive_key_from_password(password_buena, self.salt, **self.params)
+        resultado = verify_password(password_mala, self.salt, hash_bueno, **self.params)
 
         self.assertFalse(resultado)
 
@@ -376,6 +366,68 @@ class TestCadenaLog(unittest.TestCase):
         cadena = self._build_chain(self.key, self.entradas)
         otra_clave = secrets.token_bytes(32)
         self.assertEqual(hashing.verify_chain(otra_clave, cadena), 0)
+
+
+class TestHKDF(unittest.TestCase):
+    def setUp(self):
+        # Hace de secreto maestro (la salida de Argon2id o de ECDH)
+        self.secret = secrets.token_bytes(32)
+        self.salt = secrets.token_bytes(16)
+        self.info = b"kek"
+
+    # --- Positivos: lo que debe funcionar ---
+
+    # HKDF es determinista: con los mismos datos sale siempre la misma clave,
+    # por eso las claves no hace falta guardarlas, se vuelven a derivar
+    def test_mismos_datos_misma_clave(self):
+        clave_1 = hashing.hkdf_derive(self.secret, self.salt, self.info)
+        clave_2 = hashing.hkdf_derive(self.secret, self.salt, self.info)
+
+        self.assertEqual(clave_1, clave_2)
+
+    # Si no pido longitud, la clave mide 32 bytes (256 bits, lo que usa AES-256)
+    def test_longitud_por_defecto(self):
+        clave = hashing.hkdf_derive(self.secret, self.salt, self.info)
+
+        self.assertEqual(len(clave), 32)
+
+    # La clave mide justo lo que pido: menos de un bloque de SHA-256 (32 bytes),
+    # un bloque exacto y mas de un bloque
+    def test_longitud_pedida(self):
+        for longitud in (16, 32, 64, 100):
+            clave = hashing.hkdf_derive(self.secret, self.salt, self.info, longitud)
+            self.assertEqual(len(clave), longitud)
+
+    # Con salt=None la libreria usa una sal de ceros, y sigue siendo determinista
+    def test_sal_none(self):
+        clave_1 = hashing.hkdf_derive(self.secret, None, self.info)
+        clave_2 = hashing.hkdf_derive(self.secret, None, self.info)
+
+        self.assertEqual(clave_1, clave_2)
+
+    # --- Negativos: lo que debe dar distinto ---
+
+    # Con el mismo secreto y la misma sal, si cambio el info la clave tiene que
+    # cambiar: asi la KEK y la clave del log no son la misma
+    def test_info_distinto_otra_clave(self):
+        clave_kek = hashing.hkdf_derive(self.secret, self.salt, b"kek")
+        clave_log = hashing.hkdf_derive(self.secret, self.salt, b"log")
+
+        self.assertNotEqual(clave_kek, clave_log)
+
+    # Con el mismo secreto y el mismo info, si cambio la sal la clave tiene que cambiar
+    def test_sal_distinta_otra_clave(self):
+        clave_1 = hashing.hkdf_derive(self.secret, self.salt, self.info)
+        clave_2 = hashing.hkdf_derive(self.secret, secrets.token_bytes(16), self.info)
+
+        self.assertNotEqual(clave_1, clave_2)
+
+    # Con la misma sal y el mismo info, si cambio el secreto la clave tiene que cambiar
+    def test_secreto_distinto_otra_clave(self):
+        clave_1 = hashing.hkdf_derive(self.secret, self.salt, self.info)
+        clave_2 = hashing.hkdf_derive(secrets.token_bytes(32), self.salt, self.info)
+
+        self.assertNotEqual(clave_1, clave_2)
 
 
 if __name__ == "__main__":

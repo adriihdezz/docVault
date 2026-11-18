@@ -18,3 +18,6 @@ server/trust/*
 server/data/
 ca/data/
 client/data/
+
+# Apuntes personales
+apuntes_personales/

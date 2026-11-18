@@ -186,7 +186,7 @@ La verificación de identidad de médicos y farmacéuticos se realiza de forma p
 - **Decisión y por qué:** frente a PBKDF2, Argon2id es resistente a ataques con GPU/ASIC gracias a su coste en memoria (PBKDF2 no penaliza el hardware paralelo), y es el ganador de la Password Hashing Competition. El coste configurable permite ajustar los parámetros al hardware de la defensa: las funciones de `hashing.py` reciben t, m y p como parámetros, con los valores del diseño por defecto. Solo `tests/` pasa valores bajos (para que la batería no tarde minutos); ningún código de `server/`, `client/` ni `ca/` los cambia.
 - **Sal:** aleatoria de 16 bytes por usuario, generada con `secrets.token_bytes`, almacenada junto al hash.
 - **Justificación:** son funciones de derivación lentas y con coste configurable. Un atacante que obtenga la base de datos no puede probar contraseñas a gran velocidad. La sal evita ataques con tablas precalculadas y hace que dos usuarios con la misma contraseña tengan hashes distintos.
-- **Comparación:** `hmac.compare_digest`, nunca `==`, para evitar ataques de temporización.
+- **Comparación:** en tiempo constante, con el `verify` de Argon2id de `cryptography`, nunca con `==`, para evitar ataques de temporización.
 
 #### 4.2 Historial médico (cifrado simétrico)
 

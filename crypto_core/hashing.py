@@ -5,6 +5,7 @@ import os
 from cryptography.exceptions import InvalidKey
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.kdf.argon2 import Argon2id
+from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
 # Tamano del bloque interno de SHA-256, en bytes (RFC 2104)
 BLOCK_SIZE = 64
@@ -118,3 +119,14 @@ def verify_chain(key: bytes, entries: list[tuple[bytes, bytes]]) -> int | None:
             return indice
         previous_hmac = stored_tag
     return None
+
+
+# La llamare x veces, donde x es el numero de claves que derivo de la password maestra
+def hkdf_derive(
+    secret: bytes, salt: bytes | None, info: bytes, length: int = 32
+) -> bytes:
+    # Cada instancia de HKDF es de un solo uso, por eso se crea una nueva cada vez
+    kdf = HKDF(algorithm=hashes.SHA256(), length=length, salt=salt, info=info)
+
+    # El secreto se pasa a derive(), no al constructor
+    return kdf.derive(secret)
