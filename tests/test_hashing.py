@@ -275,5 +275,108 @@ class TestArgon2id(unittest.TestCase):
         self.assertFalse(resultado)
 
 
+class TestCadenaLog(unittest.TestCase):
+    # Pruebas del log encadenado (§4.4).
+    # Cada entrada del log es id || fecha || usuario || evento; aqui uso
+    # bytes fijos porque chain_hmac solo ve la entrada ya montada
+
+    @staticmethod
+    def _build_chain(key: bytes, entradas: list[bytes]) -> list[tuple[bytes, bytes]]:
+        # Construye una cadena correcta: cada hmac cuelga del anterior,
+        # y la primera entrada cuelga del genesis (32 bytes a cero)
+        previous = hashing.GENESIS_HMAC
+        cadena = []
+        for entrada in entradas:
+            tag = hashing.chain_hmac(key, entrada, previous)
+            cadena.append((entrada, tag))
+            previous = tag
+        return cadena
+
+    def setUp(self):
+        self.key = secrets.token_bytes(32)
+        self.entradas = [
+            b"1|2026-11-18T10:00|ana|alta_farmaceutico",
+            b"2|2026-11-18T10:05|ana|alta_medico",
+            b"3|2026-11-18T10:10|pablo|login",
+        ]
+
+    # --- Positivos: lo que debe funcionar ---
+
+    # La primera entrada usa 32 bytes a cero como "hmac anterior"
+    def test_primera_entrada_usa_genesis(self):
+        tag = hashing.chain_hmac(self.key, self.entradas[0], hashing.GENESIS_HMAC)
+        tag_esperado = hashing.chain_hmac(self.key, self.entradas[0], b"\x00" * 32)
+        self.assertEqual(tag, tag_esperado)
+
+    # La misma cadena siempre verifica: la verificacion es determinista
+    def test_cadena_correcta(self):
+        cadena = self._build_chain(self.key, self.entradas)
+        self.assertIsNone(hashing.verify_chain(self.key, cadena))
+
+    # Cada entrada depende del hmac anterior: mismo anterior da mismo tag
+    def test_entrada_depende_del_anterior(self):
+        genesis = hashing.GENESIS_HMAC
+        tag_1 = hashing.chain_hmac(self.key, self.entradas[0], genesis)
+
+        # Con el hmac_1 como anterior, el tag de la segunda entrada es distinto
+        tag_2 = hashing.chain_hmac(self.key, self.entradas[1], tag_1)
+        self.assertNotEqual(tag_1, tag_2)
+
+        # Y con otro "anterior" cualquiera, el tag de la misma entrada cambia
+        otro_anterior = hashing.chain_hmac(self.key, self.entradas[0], tag_1)
+        tag_otro = hashing.chain_hmac(self.key, self.entradas[1], otro_anterior)
+        self.assertNotEqual(tag_2, tag_otro)
+
+    # Una cadena sin entradas no esta rota
+    def test_cadena_vacia(self):
+        self.assertIsNone(hashing.verify_chain(self.key, []))
+
+    # --- Negativos: manipulaciones del log ---
+
+    # Cambio un bit de la segunda entrada sin tocar su hmac
+    def test_entrada_modificada(self):
+        cadena = self._build_chain(self.key, self.entradas)
+
+        entrada = cadena[1][0]
+        entrada_modificable = bytearray(entrada)
+        entrada_modificable[-1] ^= 0x01
+        cadena[1] = (bytes(entrada_modificable), cadena[1][1])
+
+        # La primera entrada sigue bien, la rota es la 1
+        self.assertEqual(hashing.verify_chain(self.key, cadena), 1)
+
+    # Borro la entrada del medio: la cadena deja de cuadrar a partir del hueco
+    def test_entrada_borrada(self):
+        cadena = self._build_chain(self.key, self.entradas)
+        cadena.pop(1)
+        # La entrada 2 ahora cuelga del hmac_0, y su hmac_2 ya no cuadra
+        self.assertEqual(hashing.verify_chain(self.key, cadena), 1)
+
+    # Un atacante inserta una entrada en medio, pero sin la clave no puede
+    # recalcular los hmac de la cadena
+    def test_entrada_insertada(self):
+        cadena = self._build_chain(self.key, self.entradas[:2])
+
+        entrada_atacante = b"99|2026-11-18T10:03|atacante|borrado_receta"
+        # El atacante fabrica un hmac como puede: este engancha al genesis,
+        # pero en la posicion 1 tendria que enganchar al hmac_0
+        tag_falso = hashing.chain_hmac(self.key, entrada_atacante, hashing.GENESIS_HMAC)
+        cadena.insert(1, (entrada_atacante, tag_falso))
+
+        self.assertEqual(hashing.verify_chain(self.key, cadena), 1)
+
+    # Intercambio la primera y la ultima: no cuadra desde la primera cambiada
+    def test_entradas_intercambiadas(self):
+        cadena = self._build_chain(self.key, self.entradas)
+        cadena[0], cadena[2] = cadena[2], cadena[0]
+        self.assertEqual(hashing.verify_chain(self.key, cadena), 0)
+
+    # Con una clave distinta, toda la cadena deja de verificar desde el principio
+    def test_clave_distinta(self):
+        cadena = self._build_chain(self.key, self.entradas)
+        otra_clave = secrets.token_bytes(32)
+        self.assertEqual(hashing.verify_chain(otra_clave, cadena), 0)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -84,3 +84,37 @@ def verify_hmac(key: bytes, message: bytes, tag: bytes) -> bool:
     # compare_digest compara en tiempo constante, sin filtrar por el tiempo
     expected_tag = hmac_sha256(key, message)
     return hmac.compare_digest(expected_tag, tag)
+
+
+# HMAC "anterior" de la primera entrada de una cadena (§4.4): 32 bytes a cero.
+# Es publico y constante: la seguridad esta en la clave, no en este valor,
+# y tiene que ser fijo para que la cadena se pueda re-verificar en cualquier momento
+GENESIS_HMAC = b"\x00" * 32
+
+
+def chain_hmac(key: bytes, entry: bytes, previous_hmac: bytes) -> bytes:
+    """HMAC encadenado de una entrada del log (§4.4):
+    hmac_i = HMAC(K, entrada_i || hmac_{i-1})
+
+    La entrada es id || fecha || usuario || evento; quien llama decide como
+    juntar los campos. Al incluir el hmac anterior, un cambio en una entrada
+    rompe tambien todos los hmac posteriores (detecta borrados e inserciones
+    en medio, no solo modificaciones).
+    """
+    return hmac_sha256(key, entry + previous_hmac)
+
+
+def verify_chain(key: bytes, entries: list[tuple[bytes, bytes]]) -> int | None:
+    """Recorre pares (entrada, hmac) en orden y recalcula la cadena completa.
+
+    Devuelve el indice de la primera entrada rota, o None si toda la cadena
+    es correcta. Lo que viene despues de una entrada rota tambien esta roto,
+    asi que basta con devolver la primera.
+    """
+    previous_hmac = GENESIS_HMAC
+    for indice, (entry, stored_tag) in enumerate(entries):
+        expected_tag = chain_hmac(key, entry, previous_hmac)
+        if not hmac.compare_digest(expected_tag, stored_tag):
+            return indice
+        previous_hmac = stored_tag
+    return None
