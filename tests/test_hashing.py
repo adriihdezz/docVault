@@ -456,6 +456,24 @@ class TestHKDF(unittest.TestCase):
 
         self.assertNotEqual(clave_1, clave_2)
 
+    # (Revision cruzada de Adrián) Test negativo nuevo: info vacio.
+    # Cada clave de DocVault lleva su etiqueta ("storage-kek", "log-hmac"...)
+    # para que dos usos nunca compartan clave. Pero si una llamada se deja la
+    # etiqueta vacia, HKDF no se queja: da una clave valida sin mas. Este test
+    # fija que la etiqueta vacia tambien es un contexto propio y distinto, asi
+    # no existe ninguna "clave por defecto" donde dos usos puedan chocar ni
+    # colarse sin darse cuenta
+    def test_info_vacio_otra_clave(self):
+        clave_etiquetada = hashing.hkdf_derive(self.secret, self.salt, b"kek")
+        clave_sin_etiqueta = hashing.hkdf_derive(self.secret, self.salt, b"")
+
+        self.assertNotEqual(clave_etiquetada, clave_sin_etiqueta)
+
+        # Y dos llamadas con la etiqueta vacia dan la misma clave entre ellas:
+        # el problema seria justamente que coincidieran con una etiquetada
+        clave_sin_etiqueta_2 = hashing.hkdf_derive(self.secret, self.salt, b"")
+        self.assertEqual(clave_sin_etiqueta, clave_sin_etiqueta_2)
+
 
 if __name__ == "__main__":
     unittest.main()
