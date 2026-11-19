@@ -1,5 +1,5 @@
 import unittest
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 
 from cryptography import x509
 from cryptography.hazmat.primitives.serialization import Encoding
@@ -107,6 +107,116 @@ class TestCertificateCA(unittest.TestCase):
         self.assertEqual(cert_cargado, self.cert)
         self.assertEqual(certificates.get_nombre(cert_cargado), "DocVault CA")
         cert_cargado.verify_directly_issued_by(cert_cargado)
+
+
+class TestEmisionVerificacion(unittest.TestCase):
+    # Emision del certificado del medico y verificacion contra la CA (§2.3, §2.7)
+
+    def setUp(self):
+        # La CA de verdad
+        self.ca_private_key, _ = generate_private_public_key()
+        self.ca_cert = certificates.create_ca_certificate(self.ca_private_key)
+
+        # El medico: claves, CSR y certificado ya emitido por la CA
+        self.medico_key, _ = generate_private_public_key()
+        self.csr = certificates.create_csr(self.medico_key, "Dr. Garcia", "28/12345")
+        self.cert = certificates.issue_certificate(
+            self.csr, self.ca_cert, self.ca_private_key
+        )
+
+    # --- Positivos: lo que debe funcionar ---
+
+    # El certificado copia el sujeto de la CSR, lleva la clave publica del
+    # medico y como emisor la CA (no el mismo)
+    def test_emitir_copia_los_datos(self):
+        self.assertEqual(certificates.get_nombre(self.cert), "Dr. Garcia")
+        self.assertEqual(certificates.get_colegiado(self.cert), "28/12345")
+        self.assertEqual(self.cert.issuer, self.ca_cert.subject)
+        self.assertEqual(
+            self.cert.public_key().public_numbers(),
+            self.medico_key.public_key().public_numbers(),
+        )
+
+    # Vale 2 anos (730 dias), como dice el plan
+    def test_validez_dos_anos(self):
+        vida = self.cert.not_valid_after_utc - self.cert.not_valid_before_utc
+        self.assertEqual(vida, timedelta(days=730))
+
+    # Verificar un certificado bueno no lanza nada
+    def test_verificar_valido(self):
+        certificates.verify_certificate(self.cert, self.ca_cert)
+
+    # Cada certificado lleva un numero de serie aleatorio: dos emisiones de la
+    # misma CSR nunca coinciden
+    def test_series_distintas(self):
+        otro_cert = certificates.issue_certificate(
+            self.csr, self.ca_cert, self.ca_private_key
+        )
+        self.assertNotEqual(self.cert.serial_number, otro_cert.serial_number)
+
+    # --- Negativos: los cuatro motivos del error y CSR alterada ---
+
+    # El farmaceutico (o el servidor) no confia en certificados que no emite
+    # la CA de trust/. Aqui el medico se autofirma
+    def test_autofirmado_por_el_medico(self):
+        cert_autofirmado = certificates.create_ca_certificate(
+            self.medico_key, nombre="Dr. Garcia"
+        )
+        with self.assertRaises(certificates.CertificateError) as contexto:
+            certificates.verify_certificate(cert_autofirmado, self.ca_cert)
+        self.assertEqual(str(contexto.exception), "emisor desconocido")
+
+    # Certificado emitido por OTRA CA: mismo rechazo
+    def test_certificado_de_otra_ca(self):
+        otra_ca_key, _ = generate_private_public_key()
+        otra_ca_cert = certificates.create_ca_certificate(otra_ca_key, "Otra CA")
+        cert_otra = certificates.issue_certificate(
+            self.csr, otra_ca_cert, otra_ca_key
+        )
+        with self.assertRaises(certificates.CertificateError) as contexto:
+            certificates.verify_certificate(cert_otra, self.ca_cert)
+        self.assertEqual(str(contexto.exception), "emisor desconocido")
+
+    # Una CA impostora con el MISMO nombre que la de verdad: el emisor cuadra,
+    # pero la firma no la hizo la clave de la CA buena
+    def test_ca_impostora_mismo_nombre(self):
+        impostor_key, _ = generate_private_public_key()
+        impostor_ca_cert = certificates.create_ca_certificate(impostor_key)
+        cert_impostor = certificates.issue_certificate(
+            self.csr, impostor_ca_cert, impostor_key
+        )
+        with self.assertRaises(certificates.CertificateError) as contexto:
+            certificates.verify_certificate(cert_impostor, self.ca_cert)
+        self.assertEqual(str(contexto.exception), "firma no válida")
+
+    # Con now posterior al final de la validez: caducado. El farmaceutico
+    # verifica en la fecha de emision de la receta, no siempre en la actual
+    def test_caducado(self):
+        cert_corto = certificates.issue_certificate(
+            self.csr, self.ca_cert, self.ca_private_key, dias=1
+        )
+        futuro = datetime.now(timezone.utc) + timedelta(days=2)
+        with self.assertRaises(certificates.CertificateError) as contexto:
+            certificates.verify_certificate(cert_corto, self.ca_cert, now=futuro)
+        self.assertEqual(str(contexto.exception), "caducado")
+
+    # Con now anterior al comienzo de la validez: aun no valido
+    def test_aun_no_valido(self):
+        ayer = datetime.now(timezone.utc) - timedelta(days=1)
+        with self.assertRaises(certificates.CertificateError) as contexto:
+            certificates.verify_certificate(self.cert, self.ca_cert, now=ayer)
+        self.assertEqual(str(contexto.exception), "aún no válido")
+
+    # CSR alterada despues de firmarla: la CA comprueba la firma y no emite
+    def test_csr_alterada_no_emite(self):
+        csr_der = self.csr.public_bytes(Encoding.DER)
+        csr_manipulada = x509.load_der_x509_csr(
+            csr_der.replace(b"28/12345", b"28/99999", 1)
+        )
+        with self.assertRaises(certificates.CertificateError):
+            certificates.issue_certificate(
+                csr_manipulada, self.ca_cert, self.ca_private_key
+            )
 
 
 if __name__ == "__main__":

@@ -1,10 +1,15 @@
 from datetime import datetime, timedelta, timezone
 
 from cryptography import x509
+from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.hazmat.primitives.serialization import Encoding
 from cryptography.x509.oid import NameOID
+
+
+class CertificateError(Exception):
+    """Error al emitir o verificar un certificado: el mensaje lleva el motivo."""
 
 
 # ==================== CSR del medico (solicitud de certificado) ====================
@@ -65,6 +70,69 @@ def create_ca_certificate(
         .add_extension(x509.BasicConstraints(ca=True, path_length=0), critical=True)
         .sign(ca_private_key, hashes.SHA256())
     )
+
+
+# ==================== Emision del certificado del medico ====================
+
+
+# La CA comprueba la CSR y emite el certificado del medico (2 anos por defecto)
+def issue_certificate(
+    csr: x509.CertificateSigningRequest,
+    ca_cert: x509.Certificate,
+    ca_private_key: ec.EllipticCurvePrivateKey,
+    dias: int = 730,
+) -> x509.Certificate:
+    # Antes de emitir, la firma de la CSR tiene que verificar: si alguien la
+    # ha alterado (por ejemplo el colegiado), la CA no emite
+    if not verify_csr(csr):
+        raise CertificateError("firma de la CSR no valida: la CA no emite")
+
+    ahora = datetime.now(timezone.utc)
+
+    return (
+        x509.CertificateBuilder()
+        # El sujeto se copia tal cual de la CSR (nombre y colegiado): copiar
+        # exacto evita errores de transcripcion
+        .subject_name(csr.subject)
+        # El emisor es la CA, no el propio medico
+        .issuer_name(ca_cert.subject)
+        # La clave publica es la de la CSR, la que va con la privada del medico
+        .public_key(csr.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(ahora)
+        .not_valid_after(ahora + timedelta(days=dias))
+        .sign(ca_private_key, hashes.SHA256())
+    )
+
+
+# ==================== Verificacion de certificados ====================
+
+
+# Comprueba que el certificado lo firmo la CA dada y que esta en vigor en now.
+# Si todo esta bien no devuelve nada; si falla, CertificateError con el motivo.
+# El parametro now permite elegir la fecha: el servidor verifica con la actual
+# y el farmaceutico con la fecha de emision de la receta (decision 15)
+def verify_certificate(
+    cert: x509.Certificate, ca_cert: x509.Certificate, now: datetime | None = None
+) -> None:
+    if now is None:
+        now = datetime.now(timezone.utc)
+
+    # 1. El emisor del certificado tiene que ser la CA que se nos da
+    if cert.issuer != ca_cert.subject:
+        raise CertificateError("emisor desconocido")
+
+    # 2. Y la firma tiene que ser de verdad de la CA (no de otro que use su nombre)
+    try:
+        cert.verify_directly_issued_by(ca_cert)
+    except (InvalidSignature, ValueError):
+        raise CertificateError("firma no válida")
+
+    # 3 y 4. Vigencia en la fecha que toca
+    if now > cert.not_valid_after_utc:
+        raise CertificateError("caducado")
+    if now < cert.not_valid_before_utc:
+        raise CertificateError("aún no válido")
 
 
 # ==================== Serializacion PEM (ficheros y trust/) ====================
