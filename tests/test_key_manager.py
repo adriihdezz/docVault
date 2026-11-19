@@ -86,6 +86,37 @@ class TestKeystore(unittest.TestCase):
         with self.assertRaises(InvalidTag):
             load_keystore(self.path, self.password, **PARAMS_TEST)
 
+    # (Revision cruzada de Adrián) Test negativo nuevo: sal del fichero cambiada.
+    # El keystore guarda tres campos (sal, nonce, cifrado) y los tests anteriores
+    # solo atacaban el "cifrado". Si alguien con acceso al disco del medico cambia
+    # la sal del JSON, la misma password deriva otra KEK y el tag de GCM ya no
+    # cuadra: ni con la password buena se puede abrir. Eso es lo correcto: mejor
+    # no abrir que abrir con cosas tocadas
+    def test_sal_del_fichero_cambiada(self):
+        save_keystore(self.path, self.private_key, self.password, **PARAMS_TEST)
+
+        # Control: tal como se guardo, si que se abre con la password buena
+        clave = load_keystore(self.path, self.password, **PARAMS_TEST)
+        self.assertEqual(
+            clave.private_numbers(), self.private_key.private_numbers()
+        )
+
+        # Cambio la sal por otra de 16 bytes, tambien en base64, para que
+        # el fichero siga pareciendo legitimo por dentro
+        with open(self.path, "r") as f:
+            datos = json.load(f)
+
+        otra_sal = base64.b64encode(os.urandom(16)).decode("ascii")
+        datos["sal"] = otra_sal
+
+        with open(self.path, "w") as f:
+            json.dump(datos, f)
+
+        # La password buena ya no sirve: con la sal cambiada la KEK derivada
+        # no es la que cifro la clave, asi que InvalidTag
+        with self.assertRaises(InvalidTag):
+            load_keystore(self.path, self.password, **PARAMS_TEST)
+
 
 class TestProtect(unittest.TestCase):
     def setUp(self):
