@@ -264,6 +264,33 @@ class TestArgon2id(unittest.TestCase):
 
         self.assertFalse(resultado)
 
+    # (Revision cruzada de Adrián) Test negativo nuevo: hash almacenado truncado.
+    # Si la base de datos devuelve un hash corrupto (columna truncada, migracion
+    # a medias...), con 31 bytes ya no puede ser igual a la derivacion de 32 y
+    # verify tiene que denegar el acceso (False), sin lanzar excepciones.
+    def test_verify_hash_truncado(self):
+        hash_esperado = hashing.derive_key_from_password(
+            self.password, self.salt, **self.params
+        )
+
+        # Control: con el hash completo la password correcta si verifica
+        self.assertTrue(
+            hashing.verify_password(
+                self.password, self.salt, hash_esperado, **self.params
+            )
+        )
+
+        # Le quito el ultimo byte: 31 en vez de 32
+        hash_truncado = hash_esperado[:-1]
+        self.assertEqual(len(hash_truncado), 31)
+
+        # Fallo seguro: no verifica y no casca aunque la password sea la buena
+        self.assertFalse(
+            hashing.verify_password(
+                self.password, self.salt, hash_truncado, **self.params
+            )
+        )
+
 
 class TestCadenaLog(unittest.TestCase):
     # Pruebas del log encadenado (§4.4).
