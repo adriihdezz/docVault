@@ -1,11 +1,24 @@
+import os
 import unittest
+
+from cryptography.hazmat.primitives.asymmetric import rsa
+from cryptography.hazmat.primitives.serialization import (
+    Encoding,
+    NoEncryption,
+    PrivateFormat,
+    PublicFormat,
+)
 
 from crypto_core.asymmetric import (
     calculate_shared_secret,
     check_sign,
     generate_private_public_key,
+    private_key_from_pkcs8,
+    private_key_to_pkcs8,
     public_key_from_bytes,
+    public_key_from_pem,
     public_key_to_bytes,
+    public_key_to_pem,
     sign,
 )
 
@@ -144,6 +157,71 @@ class TestECDH(unittest.TestCase):
         clave_modificable[-1] ^= 0x01
         with self.assertRaises(ValueError):
             public_key_from_bytes(bytes(clave_modificable))
+
+
+class TestPKCS8(unittest.TestCase):
+    def setUp(self):
+        self.private_key, self.public_key = generate_private_public_key()
+        self.message = "hola".encode()
+
+    # Caso valido (la clave que recupero es la misma que la original)
+    def test_ida_y_vuelta(self):
+        bytes_clave = private_key_to_pkcs8(self.private_key)
+        clave_recuperada = private_key_from_pkcs8(bytes_clave)
+        self.assertEqual(
+            clave_recuperada.private_numbers(), self.private_key.private_numbers()
+        )
+
+    # Caso valido (la clave recuperada firma y se verifica con la publica original)
+    def test_clave_recuperada_firma(self):
+        clave_recuperada = private_key_from_pkcs8(
+            private_key_to_pkcs8(self.private_key)
+        )
+        firma = sign(clave_recuperada, self.message)
+        self.assertTrue(check_sign(self.public_key, self.message, firma))
+
+    # Caso invalido (una clave que no es de curva eliptica se rechaza)
+    def test_clave_rsa_rechazada(self):
+        clave_rsa = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        bytes_rsa = clave_rsa.private_bytes(
+            encoding=Encoding.DER,
+            format=PrivateFormat.PKCS8,
+            encryption_algorithm=NoEncryption(),
+        )
+        with self.assertRaises(TypeError):
+            private_key_from_pkcs8(bytes_rsa)
+
+    # Caso invalido (bytes que no son una clave)
+    def test_bytes_basura(self):
+        with self.assertRaises(ValueError):
+            private_key_from_pkcs8(os.urandom(64))
+
+
+class TestPEM(unittest.TestCase):
+    def setUp(self):
+        _, self.public_key = generate_private_public_key()
+
+    # Caso valido (la clave publica que recupero es la misma que la original)
+    def test_ida_y_vuelta(self):
+        pem = public_key_to_pem(self.public_key)
+        clave_recuperada = public_key_from_pem(pem)
+        self.assertEqual(
+            public_key_to_bytes(clave_recuperada), public_key_to_bytes(self.public_key)
+        )
+
+    # Caso valido (es texto con la cabecera de una clave publica)
+    def test_cabecera_pem(self):
+        pem = public_key_to_pem(self.public_key)
+        self.assertTrue(pem.startswith(b"-----BEGIN PUBLIC KEY-----"))
+
+    # Caso invalido (una clave publica que no es de curva eliptica se rechaza)
+    def test_clave_rsa_rechazada(self):
+        clave_rsa = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        pem_rsa = clave_rsa.public_key().public_bytes(
+            encoding=Encoding.PEM, format=PublicFormat.SubjectPublicKeyInfo
+        )
+        with self.assertRaises(TypeError):
+            public_key_from_pem(pem_rsa)
 
 
 if __name__ == "__main__":
