@@ -98,3 +98,41 @@ def unprotect_private_key(blob: dict, kek: bytes) -> ec.EllipticCurvePrivateKey:
 
     # Paso los bytes a objeto clave
     return asymmetric.private_key_from_pkcs8(bytes_clave_privada)
+
+
+# ==================== secreto maestro del servidor -> claves derivadas -> DEK envuelta ====================
+
+
+def derive_master_secret(master_password: str, salt: bytes, **argon_params) -> bytes:
+    # a partir de la password saco el secreto del servidor
+    secreto = hashing.derive_key_from_password(master_password, salt, **argon_params)
+    return secreto
+
+
+def derive_server_keys(master_secret: bytes) -> dict:
+    # A partir del secreto, llamo 3 veces distintas a hkdf para generar keys distintas
+    kek = hashing.hkdf_derive(master_secret, None, b"storage-kek")
+    hmac_key = hashing.hkdf_derive(master_secret, None, b"log-hmac")
+    keystore_key = hashing.hkdf_derive(master_secret, None, b"keystore")
+    return {"storage_kek": kek, "log_hmac": hmac_key, "keystore": keystore_key}
+
+
+def wrap_dek(dek: bytes, kek: bytes) -> dict:
+    # Una vez tengo la KEK, envuelvo la DEK con AES-GCM
+    wrap = symmetric.encrypt(kek, dek)
+
+    # Pego el tag al final del ciphertext, asi se guarda en un solo campo
+    return {
+        "nonce": wrap["nonce"],
+        "cifrado": wrap["ciphertext"] + wrap["tag"],
+    }
+
+
+# Si la KEK es incorrecta (password maestra mala) o la DEK envuelta esta tocada, salta InvalidTag
+def unwrap_dek(wrapped: dict, kek: bytes) -> bytes:
+    # Separo el tag: son los ultimos 16 bytes de "cifrado"
+    ciphertext = wrapped["cifrado"][:-16]
+    tag = wrapped["cifrado"][-16:]
+
+    # Descifro con la KEK y devuelvo la DEK
+    return symmetric.decrypt(kek, wrapped["nonce"], ciphertext, tag)

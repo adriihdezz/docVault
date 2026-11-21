@@ -9,11 +9,16 @@ from cryptography.exceptions import InvalidTag
 
 from crypto_core import symmetric
 from crypto_core.asymmetric import generate_private_public_key
+from crypto_core import hashing
 from crypto_core.key_manager import (
+    derive_master_secret,
+    derive_server_keys,
     load_keystore,
     protect_private_key,
     save_keystore,
     unprotect_private_key,
+    unwrap_dek,
+    wrap_dek,
 )
 
 # Parametros bajos SOLO para los tests de Argon2id, para que no tarden
@@ -137,6 +142,54 @@ class TestProtect(unittest.TestCase):
         otra_kek = symmetric.generate_key()
         with self.assertRaises(InvalidTag):
             unprotect_private_key(blob, otra_kek)
+
+
+class TestServerKeys(unittest.TestCase):
+    def setUp(self):
+        self.password = "password maestra"
+        self.sal = hashing.generate_salt()
+        self.dek = symmetric.generate_key()
+
+    # Saca la storage_kek de una password maestra con la sal de este test
+    def _kek(self, password):
+        secreto = derive_master_secret(password, self.sal, **PARAMS_TEST)
+        return derive_server_keys(secreto)["storage_kek"]
+
+    # Caso valido (misma password y misma sal dan el mismo secreto maestro)
+    def test_mismo_secreto(self):
+        s1 = derive_master_secret(self.password, self.sal, **PARAMS_TEST)
+        s2 = derive_master_secret(self.password, self.sal, **PARAMS_TEST)
+        self.assertEqual(s1, s2)
+
+    # Caso valido (las tres claves derivadas son distintas entre si y miden 32 bytes)
+    def test_tres_claves_distintas(self):
+        secreto = derive_master_secret(self.password, self.sal, **PARAMS_TEST)
+        claves = derive_server_keys(secreto)
+        self.assertEqual(set(claves), {"storage_kek", "log_hmac", "keystore"})
+        self.assertEqual(len(set(claves.values())), 3)
+        for clave in claves.values():
+            self.assertEqual(len(clave), 32)
+
+    # Caso valido (envuelvo y desenvuelvo con la misma password, la DEK es la misma)
+    def test_ida_y_vuelta_dek(self):
+        envuelta = wrap_dek(self.dek, self._kek(self.password))
+        self.assertEqual(unwrap_dek(envuelta, self._kek(self.password)), self.dek)
+
+    # Caso invalido (password maestra incorrecta, no se puede desenvolver la DEK)
+    def test_password_maestra_incorrecta(self):
+        envuelta = wrap_dek(self.dek, self._kek(self.password))
+        with self.assertRaises(InvalidTag):
+            unwrap_dek(envuelta, self._kek("otra password"))
+
+    # Caso invalido (DEK envuelta manipulada, el tag lo detecta)
+    def test_dek_envuelta_manipulada(self):
+        kek = self._kek(self.password)
+        envuelta = wrap_dek(self.dek, kek)
+        cifrado = bytearray(envuelta["cifrado"])
+        cifrado[-1] ^= 0x01
+        envuelta["cifrado"] = bytes(cifrado)
+        with self.assertRaises(InvalidTag):
+            unwrap_dek(envuelta, kek)
 
 
 if __name__ == "__main__":
