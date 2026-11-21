@@ -1,6 +1,6 @@
 # DocVault: plan de proyecto
 
-Es una app (CLI) en Python con arquitectura cliente-servidor. Los pacientes consultan su historial, formado por sus recetas. Los médicos emiten recetas firmadas digitalmente con su propia clave. Los farmacéuticos buscan las recetas de un paciente y verifican la firma por su cuenta. Toda la comunicación viaja por un canal seguro implementado en el proyecto (sin TLS) y los datos se guardan cifrados. Este documento recoge:
+Es una app (CLI) en Python con arquitectura cliente-servidor. Los pacientes consultan su historial, formado por sus recetas. Los médicos emiten recetas firmadas digitalmente con su propia clave. Los farmacéuticos buscan las recetas de un paciente y verifican la firma por su cuenta. Toda la comunicación viaja por un canal seguro implementado en el proyecto (sin TLS) y los datos se guardan cifrados. La conexión entre cliente y servidor se simula dentro del mismo proceso, sin sockets (sección 2.1): el canal seguro se implementa entero, como si hubiera una conexión real. Este documento recoge:
 
 - Los usuarios y sus acciones
 - Los flujos principales
@@ -31,7 +31,7 @@ Es una app (CLI) en Python con arquitectura cliente-servidor. Los pacientes cons
 
 |Rol|Cómo se da de alta|Acciones|
 |---|---|---|
-|**Paciente**|Se registra él mismo desde el CLI|Consultar su historial (sus recetas)|
+|**Paciente**|Se registra él mismo desde su CLI|Consultar su historial (sus recetas)|
 |**Médico**|Obtiene su certificado de la CA y el administrador lo da de alta presentando ese certificado|Ver el historial de cualquier paciente<br>Crear y firmar recetas|
 |**Farmacéutico**|Lo da de alta el administrador|Ver el historial de un paciente (su cliente verifica la firma de cada receta)|
 |**Administrador**|Acceso local al servidor (`admin.py`)|Dar de alta médicos y farmacéuticos|
@@ -39,12 +39,15 @@ Es una app (CLI) en Python con arquitectura cliente-servidor. Los pacientes cons
 
 #### 1.2 Menús del CLI
 
-|Pantalla|Opciones|
-|---|---|
-|**Inicio (sin sesión)**|Registrarse como paciente<br>Alta de médico (genera las claves y la CSR en local, sin conectar con el servidor)<br>Iniciar sesión<br>Salir|
-|**Paciente**|Ver mi historial<br>Cerrar sesión|
-|**Médico**|Ver historial de un paciente<br>Crear y firmar receta<br>Cerrar sesión|
-|**Farmacéutico**|Ver historial de un paciente<br>Cerrar sesión|
+Hay una CLI por rol, como si cada uno tuviera su programa en su equipo:
+
+|CLI|Sin sesión|Con sesión|
+|---|---|---|
+|**Paciente** (`python -m client.patient`)|Registrarse<br>Iniciar sesión<br>Salir|Ver mi historial<br>Cerrar sesión|
+|**Médico** (`python -m client.doctor`)|Alta de médico (genera las claves y la CSR en local, sin llamar al servidor)<br>Iniciar sesión<br>Salir|Ver historial de un paciente<br>Crear y firmar receta<br>Cerrar sesión|
+|**Farmacéutico** (`python -m client.pharmacist`)|Iniciar sesión<br>Salir|Ver historial de un paciente (verifica cada receta)<br>Cerrar sesión|
+
+El usuario no elige el rol: tras el login, el servidor devuelve el rol de la cuenta. Si no es el de esa CLI, la CLI cierra la sesión y avisa. Esta comprobación es solo de uso; los permisos los comprueba siempre el servidor (sección 1.3).
 
 #### 1.3 Control de acceso
 
@@ -61,14 +64,19 @@ Al farmacéutico el servidor le envía además la firma y el certificado de cada
 
 ## 2. Flujos principales
 
-#### 2.1 Conexión
+#### 2.1 Conexión (simulada)
 
-1. El cliente abre un socket con el servidor.
+Cliente y servidor se ejecutan en el mismo proceso, sin sockets. Cada CLI carga el servidor al arrancar (`Server.load`, que pide la contraseña maestra) y la "red" es una llamada a un método del servidor que recibe y devuelve bytes. Todo el protocolo se ejecuta igual que con una conexión real: el handshake, el cifrado de cada mensaje y el anti-replay (sección 4.5).
+
+1. Al arrancar la CLI (y después de cada cierre de sesión), el cliente genera su `client_hello` y llama a `server.handshake(client_hello)`.
 2. Se ejecuta el handshake ECDHE P-256: cliente y servidor intercambian sus claves públicas efímeras (`yA`, `yB`) y un nonce aleatorio de 32 bytes cada uno (`N_C`, `N_S`).
 3. El servidor firma con ECDSA P-256 (con su clave privada a largo plazo) los valores del handshake: `"DocVault-v1" ‖ yA ‖ yB ‖ N_C ‖ N_S`.
-4. El cliente verifica esa firma ECDSA con la clave pública del servidor, que lee de `client/trust/` al arrancar (la exporta `server.py init` y se copia ahí al instalar el cliente). Si no es válida, cierra la conexión.
+4. El cliente verifica esa firma ECDSA con la clave pública del servidor, que lee de `client/trust/` al arrancar (la exporta `server.py init` y se copia ahí al instalar el cliente). Si no es válida, corta la conexión.
 5. Ambos calculan el secreto compartido (ECDH) y derivan con HKDF las claves de sesión.
-6. A partir de aquí, todos los mensajes van cifrados con AES-256-GCM.
+6. A partir de aquí, todos los mensajes van cifrados con AES-256-GCM. Cada acción es un método del servidor (`server.login`, `server.guardar_receta`...) que recibe el mensaje cifrado y devuelve la respuesta cifrada (sección 6).
+7. Al cerrar sesión, el servidor borra la sesión y el canal. La siguiente sesión hace un handshake nuevo, con claves efímeras nuevas.
+
+**Regla de la simulación:** entre cliente y servidor solo pasan bytes, nunca diccionarios ni objetos. El cliente no llama a funciones internas del servidor ni toca sus datos (base de datos, DEK, claves). Así todo lo que pasa entre los dos va realmente por el canal cifrado, y el diseño no cambia si un día se pone un socket en medio.
 
 #### 2.2 Registro de paciente \*
 
@@ -94,7 +102,7 @@ La verificación de identidad de médicos y farmacéuticos se realiza de forma p
 
 **<u>Médicos</u>**
 
-1. El médico ejecuta su cliente y, sin iniciar sesión, elige "Alta de médico".
+1. El médico ejecuta su CLI (`client.doctor`) y, sin iniciar sesión, elige "Alta de médico".
 2. Su cliente genera un par de claves ECDSA P-256. La clave privada se guarda en su keystore, cifrada con AES-256-GCM y una KEK derivada con Argon2id de una frase de paso elegida por el médico. La clave privada nunca sale de su equipo.
 3. El cliente genera una CSR (solicitud de certificado) con su nombre, su número de colegiado y su clave pública, firmada con su clave privada, y la guarda en un fichero. En el sujeto, el nombre va en `commonName` y el número de colegiado en `serialNumber` (campo estándar para identificadores del titular; la FNMT guarda ahí el DNI). Ojo: este `serialNumber` del sujeto no es el número de serie del certificado, que es otro dato.
 4. La CA, en un equipo separado del servidor, comprueba la identidad del médico fuera del sistema (DNI y número de colegiado) y ejecuta `ca.py` sobre la CSR:
@@ -131,6 +139,8 @@ La verificación de identidad de médicos y farmacéuticos se realiza de forma p
 
     Si todo es correcto, guarda la receta cifrada con AES-256-GCM y lo registra en el log. Si algo falla, la rechaza y avisa al médico.
 
+    Estas comprobaciones están dentro de `server.guardar_receta`, no en un método aparte: si el cliente tuviera que llamar primero a "comprobar" y luego a "guardar", un cliente modificado podría saltarse la comprobación.
+
 #### 2.6 Consulta del historial
 
 1. El cliente pide el historial y el servidor comprueba los permisos:
@@ -157,7 +167,7 @@ La verificación de identidad de médicos y farmacéuticos se realiza de forma p
 
 |#|Tema|Decisión|
 |---|---|---|
-|1|Canal cliente-servidor|Protocolo propio: ECDHE P-256 firmado con ECDSA por el servidor + HKDF-SHA256 + AES-256-GCM con nonce por contador. Sin TLS|
+|1|Canal cliente-servidor|Protocolo propio: ECDHE P-256 firmado con ECDSA por el servidor + HKDF-SHA256 + AES-256-GCM con nonce por contador. Sin TLS. La conexión se simula en el mismo proceso, sin sockets (sección 2.1)|
 |2|Contraseñas|Argon2id (t=3, m=64 MiB, p=4, sal de 16 bytes) + política de contraseñas (mín. 12 caracteres, mayúscula, minúscula y dígito) + bloqueo de 5 minutos tras 5 intentos|
 |3|Alta de usuarios|Pacientes: registro libre desde el CLI. Médicos y farmacéuticos: solo el administrador. Médicos: además, certificado de la CA obligatorio|
 |4|Segundo factor|No se implementa: solo contraseña|
@@ -170,7 +180,7 @@ La verificación de identidad de médicos y farmacéuticos se realiza de forma p
 |11|Base de datos|SQLite|
 |12|Control de acceso|Siempre en el servidor, con la identidad de la sesión|
 |13|Familia de algoritmos|Curva P-256 en todo el sistema (ECDHE y ECDSA)|
-|14|Servidor|Iterativo, sin hilos, para no romper SQLite ni la cadena del log (sección 8)|
+|14|Arquitectura|Tres CLIs, una por rol, y cada una carga el servidor en su proceso. Un método del servidor por acción, que recibe y devuelve bytes cifrados y hace dentro todas sus comprobaciones. El log se escribe dentro de una transacción (sección 8)|
 |15|Validez de una receta|El certificado tiene que estar en vigor en la fecha de emisión, y el servidor solo acepta recetas con la fecha actual|
 |16|Anclas de confianza|Clave pública del servidor y certificado de la CA en `client/trust/`, y certificado de la CA en `server/trust/`, copiados al instalar|
 
@@ -220,9 +230,13 @@ La verificación de identidad de médicos y farmacéuticos se realiza de forma p
     2. El servidor genera su par efímero `yB` y un nonce `N_S` de 32 bytes, y firma con su clave ECDSA a largo plazo `"DocVault-v1" ‖ yA ‖ yB ‖ N_C ‖ N_S`.
     3. El cliente verifica la firma con la clave pública del servidor, leída de `client/trust/`. Si falla, cierra la conexión.
     4. Ambos calculan el secreto compartido y derivan con HKDF-SHA256 (sal `N_C ‖ N_S`, `info="channel"`) una clave AES-256 y un IV para cada sentido (separación de dominio: una clave derivada nunca se reutiliza entre contextos).
-    5. Cada mensaje se cifra con AES-256-GCM. Cada marco en el socket es `[4 B longitud][8 B contador][ciphertext ‖ tag]`. Nonce: IV ⊕ contador del mensaje. AAD: la cabecera del marco (longitud + contador). La cabecera no se cifra, porque el receptor la necesita antes de descifrar, pero al ir en la AAD queda protegida por el tag: si alguien cambia el contador o la longitud, el descifrado falla. El tipo del mensaje no va en la AAD porque va dentro del JSON cifrado (formato de los mensajes, más abajo): así queda protegido por el tag y además oculto, y el receptor no necesita conocerlo antes de descifrar. Como `encrypt` de `symmetric.py` genera siempre un nonce aleatorio, el canal usa una segunda función de `symmetric.py` que recibe el nonce, y solo la llama `channel.py`. Va aparte, y no como parámetro opcional de `encrypt`, para que nadie pase un nonce fijo por descuido al cifrar la base de datos o un keystore (ahí sigue siendo aleatorio, sección 4.7).
+    5. Cada mensaje se cifra con AES-256-GCM. Cada mensaje cifrado es `[8 B contador][ciphertext ‖ tag]`. Nonce: IV ⊕ contador del mensaje. AAD: `longitud (4 B) ‖ contador (8 B)`, donde la longitud es la del mensaje cifrado completo. El contador no se cifra, porque el receptor lo necesita antes de descifrar, pero al ir en la AAD queda protegido por el tag: si alguien cambia el contador o recorta el mensaje, el descifrado falla. El contenido (los datos de la acción) va dentro del JSON cifrado, protegido por el tag y oculto. Como `encrypt` de `symmetric.py` genera siempre un nonce aleatorio, el canal usa una segunda función de `symmetric.py` que recibe el nonce, y solo la llama `channel.py`. Va aparte, y no como parámetro opcional de `encrypt`, para que nadie pase un nonce fijo por descuido al cifrar la base de datos o un keystore (ahí sigue siendo aleatorio, sección 4.7).
 - **Tamaño de `N_C` y `N_S`:** 32 bytes aleatorios cada uno, como los valores aleatorios de TLS. Con 256 bits la probabilidad de repetición es despreciable. Las claves públicas `yA` e `yB` se codifican siempre en 65 bytes (formato SEC1 sin comprimir de P-256). Como todas las piezas tienen tamaño fijo, la concatenación firmada `"DocVault-v1" ‖ yA ‖ yB ‖ N_C ‖ N_S` solo se puede leer de una manera. Las claves efímeras ya hacen distinta cada conexión; los nonces son un refuerzo que no depende de ello y además sirven de sal de HKDF.
-- **Formato de los mensajes:** TCP entrega un flujo de bytes, no mensajes, así que cada mensaje se envía como 4 bytes con su longitud seguidos de los datos. Durante el handshake todavía no hay claves y los mensajes van sin cifrar: `[4 B longitud][datos]`. Después, todos llevan el marco cifrado del paso 5. El receptor fija un tamaño máximo y rechaza un mensaje mayor antes de reservar memoria. Una vez descifrado, el contenido es un JSON con un campo `tipo` (`login`, `crear_receta`...), que permite al servidor repartir cada mensaje a su función y comprobar los permisos en un único sitio (sección 1.3). Se implementa en `common/protocol.py`.
+- **Formato de los mensajes:** durante el handshake todavía no hay claves y los mensajes van sin cifrar, como bytes de tamaño fijo salvo la firma, que va al final:
+    - `client_hello = yA (65 B) ‖ N_C (32 B)`, 97 bytes;
+    - `server_hello = yB (65 B) ‖ N_S (32 B) ‖ firma (DER, unos 70-72 B)`.
+
+    Después, todos llevan el formato cifrado del paso 5. Una vez descifrado, el contenido es un JSON con los datos de la acción. No hace falta un campo `tipo`, porque cada acción es un método distinto del servidor (sección 6). La conversión entre diccionario y bytes y el formato de las respuestas están en `common/protocol.py`.
 - **Por qué no se cifra la receta para el paciente:** la receta viaja protegida por este canal y se guarda cifrada con la DEK. Cifrarla además solo para el paciente impediría que el servidor la verificara y que el farmacéutico la leyera.
 - **Justificación:** las claves efímeras aportan secreto hacia adelante. La firma del servidor sobre los dos valores públicos evita el ataque de intermediario, y al incluir `yA` y `N_C` no se puede reutilizar en otra conexión. El contador hace imposible repetir un nonce y permite rechazar mensajes repetidos o reordenados (anti-replay). Frente a RSA-OAEP: una sola familia de curvas en todo el sistema (coherencia con las firmas), claves y mensajes más pequeños, y no introduce una segunda temática en la memoria.
 
@@ -300,12 +314,12 @@ DocVault/
 │
 ├── common/               # Código compartido por cliente y servidor que no es criptografía
 │   ├── receta.py         # Campos de la receta, validación y JSON canónico
-│   ├── protocol.py       # Envío y recepción por socket, tipos de mensaje
+│   ├── protocol.py       # Diccionario <-> bytes y formato de las respuestas
 │   └── validation.py     # Política de contraseñas y validación de entradas
 │
 ├── server/               # Servidor local
 │   ├── db.py             # SQLite (decisión 11)
-│   ├── server.py         # Sockets, escucha de peticiones
+│   ├── server.py         # class Server: init, arranque, handshake y un método por acción
 │   ├── admin.py          # Alta de médicos (con certificado) y farmacéuticos
 │   ├── trust/            # Certificado de la CA (fuera de git)
 │   └── data/             # docvault.db, la base de datos SQLite (fuera de git)
@@ -314,11 +328,11 @@ DocVault/
 │   ├── ca.py
 │   └── data/             # Keystore de la CA y su certificado (fuera de git)
 │
-├── client/               # Interfaz CLI
-│   ├── main.py           # Inicio, registro de paciente, alta de médico, login
-│   ├── doctor.py
-│   ├── patient.py
-│   ├── pharmacist.py
+├── client/               # Interfaz: una CLI por rol
+│   ├── connection.py     # Handshake, envío cifrado (enviar) y login con el rol esperado
+│   ├── doctor.py         # python -m client.doctor: alta de médico, crear receta, historial
+│   ├── patient.py        # python -m client.patient: registro, mi historial
+│   ├── pharmacist.py     # python -m client.pharmacist: historial y verificación local
 │   ├── trust/            # Clave pública del servidor y certificado de la CA (fuera de git)
 │   └── data/             # Keystore del médico, su CSR y su certificado (fuera de git)
 │
@@ -336,7 +350,19 @@ DocVault/
 
 **Organización de los tests:** un archivo de tests por módulo de `crypto_core`, más `test_integration.py` para los flujos completos. Dentro de cada archivo, las pruebas positivas y negativas se separan en clases (`TestCifrado` / `TestIntegridad`). Convención para que `unittest discover` los encuentre: archivo `test_<modulo>.py`, método `test_<escenario>`.
 
-**Regla de dependencias:** `crypto_core` no importa nada de `common`, `server`, `client` ni `ca`. `common` puede usar `crypto_core`, pero no importa nada de `server`, `client` ni `ca`. Las capas superiores dependen de las inferiores, nunca al revés. Esto permite probar la criptografía de forma aislada.
+**Regla de dependencias:** `crypto_core` no importa nada de `common`, `server`, `client` ni `ca`. `common` puede usar `crypto_core`, pero no importa nada de `server`, `client` ni `ca`. Las capas superiores dependen de las inferiores, nunca al revés. Esto permite probar la criptografía de forma aislada. `client/` importa la clase `Server` solo para cargarlo y llamar a sus métodos públicos (los de la tabla siguiente); nunca usa sus funciones internas ni su base de datos.
+
+**Interfaz del servidor:** es lo único que ve el cliente. Salvo `load` y `handshake`, cada método recibe un mensaje cifrado y devuelve la respuesta cifrada. Dentro, descifra con anti-replay, comprueba el rol de la sesión, hace las comprobaciones de su acción y lo apunta en el log.
+
+|Método|Quién lo llama|Qué hace dentro|
+|---|---|---|
+|`Server.load(db_path)`|Las tres CLIs al arrancar|Pide la contraseña maestra, desenvuelve la DEK y carga la clave de firma y la clave del log (sección 4.7)|
+|`handshake(client_hello) -> server_hello`|Las tres CLIs|Par efímero, firma del transcript y canal del servidor (sección 4.5)|
+|`registro(cifrado)`|Paciente|Política de contraseñas, usuario nuevo y Argon2id (sección 2.2)|
+|`login(cifrado)` / `logout(cifrado)`|Las tres CLIs|Argon2id, bloqueo y sesión (sección 2.4). El login devuelve el rol|
+|`guardar_receta(cifrado)`|Médico|Las seis comprobaciones de la sección 2.5, cifrado con la DEK y log|
+|`historial(cifrado)`|Las tres CLIs|Permisos de la sección 2.6. Al farmacéutico le añade la firma y el certificado (sección 2.7)|
+|`veredicto(cifrado)`|Farmacéutico|Registra el resultado de la verificación en el log|
 
 **Por qué `common/`:** el JSON canónico se usa en tres sitios (el médico lo firma, el servidor lo verifica y el farmacéutico lo vuelve a verificar), y la política de contraseñas se comprueba en el cliente y en el servidor. Con una sola copia, lo que se firma es exactamente lo que se verifica y la regla es la misma en los dos lados. No puede ir en `client/` ni en `server/`, porque el otro lado tendría que importarlo de ahí, ni en `crypto_core/`, que debe ser criptografía pura.
 
@@ -354,9 +380,10 @@ DocVault/
 |2|Una receta con la dosis modificada después de firmarla (p. ej. por un servidor o una base de datos comprometidos)|El servidor o el cliente del farmacéutico detectan la firma inválida y la rechazan.|
 |3|Modificación del tag AES-GCM del historial|Se lanza excepción de integridad (`InvalidTag`). No se devuelven datos.|
 |4|Un usuario pide el historial de otro cambiando el ID en la petición|El servidor responde con denegación. La comprobación se hace en el servidor, no en el cliente.|
-|5|Servidor falso en el handshake (firma con otra clave)|El cliente rechaza la firma y cierra la conexión.|
+|5|Servidor falso en el handshake (firma con otra clave)|El cliente rechaza la firma y corta la conexión.|
 |6|Certificado de médico autofirmado, de otra CA o caducado|`admin.py`, el servidor y el cliente del farmacéutico lo rechazan.|
 |7|Entrada del log modificada o borrada en medio|La cadena de HMAC deja de cuadrar y se detecta la manipulación.|
+|8|Mensaje del canal repetido, modificado o reflejado (se pasa dos veces el mismo cifrado a `server.guardar_receta`, o se cambia un byte)|El servidor lo rechaza antes de ejecutar la acción: `ReplayError` o `InvalidTag`.|
 
 ## 8. Limitaciones conocidas
 
@@ -370,7 +397,8 @@ DocVault/
 - **Fecha de emisión.** Quien robe la clave de un médico podría firmar recetas con una fecha antigua, en la que el certificado aún era válido. El servidor las rechazaría al recibirlas, pero un servidor comprometido podría aceptarlas. Lo resolvería un sellado de tiempo de un tercero (TSA), que queda fuera del alcance.
 - **Integridad de `client/trust/` y `server/trust/`.** La clave pública del servidor y el certificado de la CA son públicos y no van cifrados, pero quien pueda modificar esos ficheros puede hacerse pasar por el servidor o por la CA: en el cliente, suplantando al servidor o validando recetas falsas; en el servidor, haciendo que `admin.py` acepte médicos con certificados de una CA falsa. Se confía en que la instalación del cliente y del servidor no ha sido manipulada.
 - **Permisos en Windows.** Los keystores se crean con permisos `600` (sección 4.7), pero en Windows `os.chmod` apenas aplica ACL reales: los permisos efectivos dependen del sistema.
-- **Servidor iterativo.** El servidor no usa hilos: atiende a un cliente y no acepta al siguiente hasta que ese se desconecta. Así se evita que dos escrituras simultáneas rompan SQLite o la cadena del log, a costa de que un cliente conectado sin hacer nada bloquee a los demás. En la demostración hay que cerrar un cliente antes de abrir el siguiente. Por el mismo motivo, `admin.py`, que escribe en la base de datos y en el log desde otro proceso, se ejecuta con el servidor parado.
+- **Conexión simulada en el mismo proceso.** No hay red, y cliente y servidor comparten proceso (sección 2.1). El canal seguro se implementa y se ejecuta entero, pero en la práctica no protege frente a nadie: la DEK, las claves del servidor y la clave del médico descifrada están en la misma memoria. Por eso cada CLI pide la contraseña maestra al arrancar. En un despliegue real el servidor iría en otro equipo y solo cambiaría el transporte: los métodos del servidor ya reciben y devuelven bytes.
+- **Varias CLIs a la vez.** Cada CLI es un proceso con su propio servidor sobre la misma base de datos. SQLite serializa las escrituras, pero si dos procesos leyeran a la vez el último HMAC del log, los dos encadenarían con el mismo y la cadena se rompería. Por eso leer el último HMAC y escribir la entrada nueva se hace dentro de una misma transacción (`BEGIN IMMEDIATE`). `admin.py` usa la misma función, así que puede ejecutarse aunque haya CLIs abiertas.
 
 ---
 
@@ -393,9 +421,10 @@ python -m ca.ca init                   # claves de la CA; exporta su certificado
 python -m server.server init           # sal, DEK y claves del servidor; exporta su clave pública
 # copiar el certificado de la CA y la clave pública del servidor a client/trust/
 # copiar el certificado de la CA a server/trust/
-python -m server.admin                 # alta de médicos y farmacéuticos (con el servidor parado)
-python -m server.server                # terminal 1 (pide la contraseña maestra)
-python -m client.main                  # terminal 2
+python -m server.admin                 # alta de médicos y farmacéuticos
+python -m client.patient               # CLI del paciente (pide la contraseña maestra)
+python -m client.doctor                # CLI del médico
+python -m client.pharmacist            # CLI del farmacéutico
 python -m unittest discover tests      # pruebas
 ```
 

@@ -4,6 +4,8 @@ Del martes 17 al domingo 29 de noviembre. **La entrega es el domingo 29 a las 23
 
 Este plan sale de `DocVault_plan.md` (cerrado el 17 de noviembre): si algo no cuadra, manda el plan. La dispensación, el TOTP y los pacientes asignados quedan fuera del alcance.
 
+**Cambio del 21 de noviembre:** se quitan los sockets. Hay tres CLIs, una por rol, y cada una carga el servidor en su proceso. La "red" es una llamada a un método del servidor que recibe y devuelve bytes cifrados (§6, interfaz del servidor). El handshake y el canal cifrado se mantienen enteros. Los días 5 a 12 ya están adaptados.
+
 Hecho antes del día 1: `crypto_core/symmetric.py` (AES-GCM), `crypto_core/asymmetric.py` (ECDSA y ECDH) con sus tests, `.gitignore` con bases de datos, claves, las carpetas `trust/` y `data/`, carpetas de §6 y `DocVault_plan.md` revisado y cerrado.
 
 Cada tarea tiene dos partes:
@@ -27,13 +29,13 @@ Tres reglas:
 | **2** · mié 18 | HKDF | Log encadenado con HMAC | Fusionar `hashing.py` |
 | **3** · jue 19 | PKCS#8 y keystore con frase de paso | CSR y certificado de la CA | - |
 | **4** · vie 20 | Secreto maestro y DEK envuelta | Emisión y verificación de certificados | Explicación cruzada |
-| **5** · sáb 21 | Cifrado con nonce dado, marcos del socket, cifrado del canal | `ca.py`, inicio del handshake | Acordar la interfaz del canal |
+| **5** · sáb 21 | Cifrado con nonce dado y cifrado del canal | `ca.py` (hecho), inicio del handshake | Confirmar el formato del handshake |
 | **6** · dom 22 | Descifrado del canal con anti-replay | Verificación del servidor y claves de sesión | **Control: el canal funciona** |
-| **7** · lun 23 | `common/`: validación, protocolo, receta | `server/db.py` | `server.py init` y arranque |
-| **8** · mar 24 | Registro y login con bloqueo | Log del servidor y `admin.py` | Bucle del servidor (lo primero) |
-| **9** · mié 25 | Recetas cifradas e historial | Alta de receta y veredicto del farmacéutico | **Control: una receta entra y se recupera** |
-| **10** · jue 26 | `client/main.py` y `client/doctor.py` | `client/patient.py` y `client/pharmacist.py` | Demostración completa |
-| **11** · vie 27 | Tests de integración, logs, `except` | Tests de integración, logs, `except`, README | README en carpeta limpia. **Último día de código** |
+| **7** · lun 23 | `common/`: validación, protocolo, receta | `server/db.py` | `server.py init` y `Server.load` |
+| **8** · mar 24 | Registro y login con bloqueo | Log del servidor en transacción y `admin.py` | Esqueleto de `Server` y `client/connection.py` (lo primero) |
+| **9** · mié 25 | Recetas cifradas e historial | `guardar_receta` y veredicto del farmacéutico | **Control: una receta entra y se recupera** |
+| **10** · jue 26 | `login` y CLI `client/doctor.py` | CLIs `client/patient.py` y `client/pharmacist.py` | Demostración completa |
+| **11** · vie 27 | Tests de integración (con replay), logs, `except` | Tests de integración, logs, `except`, README | README en carpeta limpia. **Último día de código** |
 | **12** · sáb 28 | Memoria | Memoria | Propósito y estructura |
 | **13** · dom 29 | Corregir memoria de Adrián | Corregir memoria de Pablo | Entrega antes de las 20:00 |
 
@@ -192,7 +194,7 @@ Explicación cruzada de `key_manager.py` y `certificates.py`.
 
 ### Juntos (antes de empezar)
 
-Acordar qué devuelve el handshake y qué recibe la capa de mensajes: los nombres de los campos de `client_hello` y `server_hello` y el diccionario de claves de sesión. El formato del marco y la AAD ya están fijados en §4.5.
+Confirmar lo que ya fija el plan: el formato en bytes del handshake (`client_hello = yA ‖ N_C`, 97 bytes; `server_hello = yB ‖ N_S ‖ firma`, §4.5), el diccionario de claves de sesión (`c2s_key`, `c2s_iv`, `s2c_key`, `s2c_iv`) y los nombres de los métodos de `Server` (§6). La AAD del canal ya está fijada en §4.5.
 
 ### Pablo
 
@@ -205,30 +207,19 @@ Acordar qué devuelve el handshake y qué recibe la capa de mensajes: los nombre
 
 En `tests/test_symmetric.py`: con el mismo nonce el resultado es determinista; `decrypt` lo descifra; un nonce de otro tamaño lanza `ValueError`.
 
-**2. Marcos del socket (§4.5)**
-
-*Qué hay que implementar.* TCP entrega un flujo de bytes, no mensajes. Cada mensaje se manda como 4 bytes con su longitud y después los datos. El receptor lee exactamente esa cantidad y rechaza un mensaje mayor que el máximo antes de reservar memoria.
-
-*Qué hay que hacer en el código.* En `common/protocol.py`:
-- `MAX_FRAME = 1_048_576` (1 MiB).
-- `send_frame(sock, data: bytes)`, con `struct.pack(">I", len(data))` y `sock.sendall`.
-- `recv_frame(sock) -> bytes`, con un `_recv_exact(sock, n)` que repite `recv` hasta tener `n` bytes. Si la conexión se cierra a medias, `ConnectionError`; si la longitud supera `MAX_FRAME`, `ValueError`.
-
-En `tests/test_protocol.py`, con `socket.socketpair()`: ida y vuelta; varios mensajes seguidos; mensaje vacío; longitud mayor que el máximo; conexión cerrada a medias.
-
-**3. Cifrado de los mensajes del canal (§4.5, paso 5)**
+**2. Cifrado de los mensajes del canal (§4.5, paso 5)**
 
 *Qué hay que implementar.* Tras el handshake, cada sentido tiene su clave y su IV. Cada mensaje lleva un contador que empieza en 0 y sube de uno en uno. Con él se forma el nonce (`IV ⊕ contador`) y va en la AAD, de modo que si alguien cambia el contador, el tag falla.
 
 *Qué hay que hacer en el código.* En `crypto_core/channel.py`:
 - `class SecureChannel`, construida con `send_key`, `send_iv`, `recv_key`, `recv_iv`.
-- `encrypt_message(self, plaintext: bytes) -> bytes`: nonce = `IV ⊕ contador` (contador en 12 bytes big-endian) y AAD = la cabecera del marco (§4.5): `longitud (4 bytes) ‖ contador (8 bytes)`, donde `longitud` = `len(contador ‖ ciphertext ‖ tag)`, el mismo valor que escribirá `send_frame`. Devuelve `contador (8 bytes) ‖ ciphertext ‖ tag`.
+- `encrypt_message(self, plaintext: bytes) -> bytes`: nonce = `IV ⊕ contador` (contador en 12 bytes big-endian) y AAD = `longitud (4 bytes) ‖ contador (8 bytes)` (§4.5), donde `longitud` = `len(contador ‖ ciphertext ‖ tag)` = `8 + len(plaintext) + 16`. Devuelve `contador (8 bytes) ‖ ciphertext ‖ tag`: son los bytes que se pasan al método del servidor.
 
-`channel.py` no importa `common` (regla de §6): calcula la longitud él mismo (`8 + len(plaintext) + 16`), devuelve bytes, y quien lo usa los manda con `send_frame`.
+`channel.py` no importa `common` (regla de §6): solo recibe y devuelve bytes.
 
 ### Adrián
 
-**1. `ca/ca.py` (§2.3)**
+**1. `ca/ca.py` (§2.3)** · *Hecho el 20 de noviembre (commit `3dc479a`).*
 
 *Qué hay que implementar.* La CA es un programa aparte que se ejecuta en otro equipo. `init` crea su par de claves, guarda la privada en un keystore con frase de paso y exporta su certificado para copiarlo en `client/trust/` y en `server/trust/` (§6). `emitir` recibe la CSR de un médico, enseña nombre y colegiado para que la CA los compare con los documentos, y si se confirma emite el certificado.
 
@@ -238,12 +229,12 @@ En `tests/test_protocol.py`, con `socket.socketpair()`: ida y vuelta; varios men
 
 **2. Inicio del handshake (§4.5, pasos 1 y 2)**
 
-*Qué hay que implementar.* Cliente y servidor acuerdan una clave con ECDH efímero sobre P-256: cada conexión usa un par de claves nuevo, así que robar después la clave del servidor no permite leer conversaciones pasadas. El cliente manda `yA` y un nonce `N_C` de 32 bytes. El servidor responde con `yB`, `N_S` y la firma con su clave a largo plazo de `"DocVault-v1" ‖ yA ‖ yB ‖ N_C ‖ N_S`. `yA` e `yB` van en formato SEC1 sin comprimir (65 bytes) y los nonces miden 32: como todas las piezas tienen tamaño fijo, esa concatenación solo se puede leer de una forma. Los mensajes del handshake van en marcos sin cifrar, `[4 B longitud][datos]` (§4.5).
+*Qué hay que implementar.* Cliente y servidor acuerdan una clave con ECDH efímero sobre P-256: cada conexión usa un par de claves nuevo, así que robar después la clave del servidor no permite leer conversaciones pasadas. El cliente manda `yA` y un nonce `N_C` de 32 bytes. El servidor responde con `yB`, `N_S` y la firma con su clave a largo plazo de `"DocVault-v1" ‖ yA ‖ yB ‖ N_C ‖ N_S`. `yA` e `yB` van en formato SEC1 sin comprimir (65 bytes) y los nonces miden 32: como todas las piezas tienen tamaño fijo, esa concatenación solo se puede leer de una forma. Los mensajes del handshake van sin cifrar, como bytes: es lo que la CLI le pasa a `server.handshake` y lo que este le devuelve (§2.1, §4.5).
 
 *Qué hay que hacer en el código.* En `crypto_core/channel.py`:
 - `transcript(yA: bytes, yB: bytes, n_c: bytes, n_s: bytes) -> bytes`.
-- `client_hello() -> tuple[private_key, dict]`: genera el par efímero y `N_C`; devuelve la privada y `{"yA", "n_c"}` en bytes (`public_key_to_bytes`).
-- `server_hello(server_signing_key, hello: dict) -> tuple[private_key, dict]`: genera `yB` y `N_S`, firma el transcript con `asymmetric.sign` y devuelve la privada efímera y `{"yB", "n_s", "firma"}`.
+- `client_hello() -> tuple[private_key, bytes]`: genera el par efímero y `N_C`; devuelve la privada y `yA ‖ N_C` (97 bytes, `yA` con `public_key_to_bytes`).
+- `server_hello(server_signing_key, hello: bytes) -> tuple[private_key, bytes]`: separa `yA` (`hello[:65]`) y `N_C` (`hello[65:97]`) y comprueba que `hello` mide 97 bytes (si no, `ValueError`). Genera `yB` y `N_S`, firma el transcript con `asymmetric.sign` y devuelve la privada efímera y `yB ‖ N_S ‖ firma`.
 
 ---
 
@@ -256,7 +247,8 @@ En `tests/test_protocol.py`, con `socket.socketpair()`: ida y vuelta; varios men
 *Qué hay que implementar.* El receptor lleva su propio contador de lo que espera recibir. Si llega un mensaje con un contador distinto, es repetido o está desordenado y se rechaza antes de descifrarlo. Como cada sentido tiene su propia clave, un mensaje que se devuelve al que lo envió (reflejado) tampoco descifra.
 
 *Qué hay que hacer en el código.* En `crypto_core/channel.py`:
-- `SecureChannel.decrypt_message(self, frame: bytes) -> bytes`: separa el contador, lo compara con el esperado (si no coincide, `ReplayError`), rearma la AAD (`len(frame)` en 4 bytes ‖ contador), descifra con `decrypt` (si falla, `InvalidTag`) y sube el contador.
+- `class ReplayError(Exception)`.
+- `SecureChannel.decrypt_message(self, message: bytes) -> bytes`: separa el contador, lo compara con el esperado (si no coincide, `ReplayError`), rearma la AAD (`len(message)` en 4 bytes ‖ contador), descifra con `decrypt` (si falla, `InvalidTag`) y sube el contador.
 
 En `tests/test_channel.py`, negativos del handshake de Adrián: servidor falso (firma con otra clave); transcript con un byte cambiado; firma de una conexión anterior reutilizada con otros `N_C`.
 
@@ -268,15 +260,15 @@ En `tests/test_channel.py`, negativos del handshake de Adrián: servidor falso (
 
 *Qué hay que hacer en el código.* En `crypto_core/channel.py`:
 - `class HandshakeError(Exception)`.
-- `verify_server_hello(server_public_key, yA, yB, n_c, n_s, firma) -> None`: rearma el transcript y llama a `asymmetric.check_sign`. Si falla, `HandshakeError`.
+- `verify_server_hello(server_public_key, hello: bytes, reply: bytes) -> None`: separa `yA` y `N_C` de `hello`, y `yB`, `N_S` y la firma de `reply` (`reply[:65]`, `reply[65:97]`, `reply[97:]`), rearma el transcript y llama a `asymmetric.check_sign`. Si falla o `reply` es demasiado corto, `HandshakeError`.
 - `derive_session_keys(shared_secret, n_c, n_s) -> dict`: un único `hkdf_derive` de 88 bytes partido en `c2s_key` (32), `c2s_iv` (12), `s2c_key` (32) y `s2c_iv` (12).
 - `client_channel(keys) -> SecureChannel` y `server_channel(keys) -> SecureChannel`, cada uno con las claves de envío y recepción en el orden correcto.
 
-En `tests/test_channel.py`, negativos de la capa de Pablo: mensaje repetido; mensaje modificado; dos mensajes en orden inverso; mensaje reflejado al que lo envió.
+En `tests/test_channel.py`: `reply` con un byte de `yB` o de `N_S` cambiado lanza `HandshakeError` (la firma ya no cuadra con el transcript). Negativos de la capa de Pablo: mensaje repetido; mensaje modificado; dos mensajes en orden inverso; mensaje reflejado al que lo envió.
 
 ### Juntos
 
-En `tests/test_channel.py`: handshake completo entre un cliente y un servidor de prueba y mensajes en los dos sentidos.
+En `tests/test_channel.py`: handshake completo llamando a las funciones en orden (`client_hello` → `server_hello` → `verify_server_hello` → `calculate_shared_secret` y `derive_session_keys` en los dos lados → `client_channel` y `server_channel`) y mensajes en los dos sentidos.
 
 **Control: el canal tiene que funcionar hoy.** Si no, el día 7 se dedica a cerrarlo.
 
@@ -296,14 +288,15 @@ En `tests/test_channel.py`: handshake completo entre un cliente y un servidor de
 
 En `tests/test_validation.py`: un caso por regla incumplida y uno válido.
 
-**2. Tipos de mensaje (§4.5, decisión 6)**
+**2. Formato de los mensajes (§4.5)**
 
-*Qué hay que implementar.* Dentro del canal, cada mensaje es un JSON con un campo `tipo`. El servidor reparte cada mensaje a su función según ese campo y comprueba los permisos en un único sitio (§1.3). Las respuestas tienen siempre la misma forma.
+*Qué hay que implementar.* Dentro del canal, cada mensaje es un JSON con los datos de la acción. No lleva campo `tipo`, porque cada acción es un método distinto del servidor (§6). Las respuestas tienen siempre la misma forma. Los bytes (la firma) van en base64 dentro del JSON.
 
 *Qué hay que hacer en el código.* En `common/protocol.py`:
-- Constantes: `REGISTRO`, `LOGIN`, `LOGOUT`, `CREAR_RECETA`, `HISTORIAL`, `VEREDICTO`. Ver el historial es la misma acción para los tres roles (§1.3).
-- `make_request(tipo, **datos) -> bytes` y `parse_message(data: bytes) -> dict`: JSON en UTF-8; si falta `tipo` o no es conocido, `ValueError`.
-- `make_response(ok: bool, datos=None, error=None) -> bytes`.
+- `encode(datos: dict) -> bytes` y `decode(data: bytes) -> dict`: JSON en UTF-8. Si no es JSON válido o no es un objeto, `ValueError`.
+- `make_response(ok: bool, datos=None, error=None) -> bytes`: `{"ok", "datos", "error"}` ya codificado.
+
+En `tests/test_protocol.py`: ida y vuelta; bytes que no son JSON; JSON que no es un objeto; forma de la respuesta de éxito y de error.
 
 **3. Receta y JSON canónico (§4.3)**
 
@@ -337,11 +330,11 @@ En `tests/test_db.py`, con `":memory:"`: alta y lectura de cada tabla; `username
 
 **`server.py init` y arranque (§4.7)**
 
-*Qué hay que implementar.* `init` se ejecuta una vez al instalar el servidor. Pide la contraseña maestra, genera la sal maestra, la DEK y el par de claves de firma, guarda en `claves_servidor` la sal (fila `maestra`), la DEK envuelta (fila `dek`) y la clave privada cifrada (fila `firma_servidor`), y exporta la clave pública para `client/trust/`. Al arrancar normalmente, pide la contraseña, rehace las derivaciones y desenvuelve la DEK. Si la contraseña es incorrecta, el tag falla y el servidor no arranca.
+*Qué hay que implementar.* `init` se ejecuta una vez al instalar el servidor. Pide la contraseña maestra, genera la sal maestra, la DEK y el par de claves de firma, guarda en `claves_servidor` la sal (fila `maestra`), la DEK envuelta (fila `dek`) y la clave privada cifrada (fila `firma_servidor`), y exporta la clave pública para `client/trust/`. Al arrancar cada CLI (y `admin.py`), se carga el servidor: pide la contraseña, rehace las derivaciones y desenvuelve la DEK. Si la contraseña es incorrecta, el tag falla y la CLI no arranca.
 
-*Qué hay que hacer en el código.* En `server/server.py`, ejecutado como `python -m server.server`:
-- `init_server(db_path, export_path)`: `getpass` dos veces, `generate_salt`, `derive_master_secret`, `derive_server_keys`, `symmetric.generate_key` para la DEK, `wrap_dek`, `generate_private_public_key`, `protect_private_key` con la clave `keystore`, guardado con `save_server_key` en las tres filas y `public_key_to_pem` a `server_public.pem`.
-- `load_server(db_path) -> ServerState`: un objeto con `conn`, `dek`, `signing_key` y `log_key`. Con una contraseña incorrecta, mensaje claro y salida.
+*Qué hay que hacer en el código.* En `server/server.py`:
+- `init_server(db_path, export_path)`, ejecutado como `python -m server.server init`: `getpass` dos veces, `generate_salt`, `derive_master_secret`, `derive_server_keys`, `symmetric.generate_key` para la DEK, `wrap_dek`, `generate_private_public_key`, `protect_private_key` con la clave `keystore`, guardado con `save_server_key` en las tres filas y `public_key_to_pem` a `server_public.pem`.
+- `class Server` con `Server.load(db_path, password=None) -> Server`: guarda `conn`, `dek`, `signing_key`, `log_key` y el certificado de la CA de `server/trust/ca_cert.pem`. Si no se le pasa la contraseña, la pide con `getpass` (los tests se la pasan). Con una contraseña incorrecta, mensaje claro y salida.
 
 ---
 
@@ -349,14 +342,19 @@ En `tests/test_db.py`, con `":memory:"`: alta y lectura de cada tabla; `username
 
 ### Juntos (lo primero del día)
 
-**Bucle del servidor (decisión 12)**
+**Esqueleto de `Server` y conexión del cliente (§2.1, §6)**
 
-*Qué hay que implementar.* El servidor atiende a un cliente cada vez, sin hilos, para que dos escrituras a la vez no rompan SQLite ni la cadena del log. Por cada conexión: handshake, y después un bucle que recibe un marco, lo descifra, mira el `tipo`, comprueba que el rol de la sesión puede hacer eso y llama a la función que toca. La sesión (usuario y rol) vive solo en esa conexión y la pone el servidor, nunca el cliente (§1.3).
+*Qué hay que implementar.* No hay sockets: la CLI llama a los métodos del servidor y entre los dos solo pasan bytes (§2.1). El servidor tiene una sesión y un canal a la vez. `handshake` los crea; cada método descifra el mensaje con su canal (con anti-replay), comprueba el rol de la sesión, hace su trabajo y devuelve la respuesta cifrada. La sesión (usuario, id y rol) la pone el servidor en el login, nunca el cliente (§1.3). En el cliente, `Connection` hace el handshake, verifica la firma del servidor y cifra cada petición, para que las tres CLIs no lo repitan. Va hoy, y no el día 10, porque los tests de integración de los días 8 y 9 hablan con el servidor a través de ella.
 
-*Qué hay que hacer en el código.* En `server/server.py`:
-- `serve(state, host="127.0.0.1", port=5000)`: `socket`, `bind`, `listen` y un `accept` cada vez.
-- `handle_connection(state, sock)`: `recv_frame` del `client_hello`, `server_hello`, `calculate_shared_secret`, `derive_session_keys`, `server_channel`, y el bucle `recv_frame` → `decrypt_message` → `parse_message` → reparto.
-- `HANDLERS = {tipo: (funcion, roles_permitidos)}`: si el rol de la sesión no está en `roles_permitidos`, respuesta de error sin llamar a la función. `REGISTRO` y `LOGIN` se permiten sin sesión.
+*Qué hay que hacer en el código.*
+- `server/server.py`, en `Server`:
+  - `handshake(self, hello: bytes) -> bytes`: `server_hello`, `calculate_shared_secret`, `derive_session_keys` y `server_channel`. Guarda el canal en `self.canal` y deja `self.sesion = None`.
+  - `_descifrar(self, cifrado: bytes) -> dict`: `decrypt_message` y `decode`.
+  - `_responder(self, ok, datos=None, error=None) -> bytes`: `make_response` y `encrypt_message`.
+  - `_requiere_rol(self, *roles) -> bool`: hay sesión y su rol está en `roles`.
+- `client/connection.py`:
+  - `class Connection`, construida con `server` y la clave pública del servidor: `client_hello`, `server.handshake`, `verify_server_hello` (si falla, `HandshakeError` y no se sigue), `derive_session_keys` y `client_channel`.
+  - `enviar(self, metodo_servidor, **datos) -> dict`: `encode`, `encrypt_message`, `metodo_servidor(cifrado)`, `decrypt_message` y `decode`.
 
 ### Pablo
 
@@ -364,12 +362,12 @@ En `tests/test_db.py`, con `":memory:"`: alta y lectura de cada tabla; `username
 
 *Qué hay que implementar.* El paciente se registra solo y se comprueba en el servidor la política de contraseñas. En el login, si algo falla, el error es siempre el mismo ("usuario o contraseña incorrectos"), para no revelar si el usuario existe. Tras 5 fallos la cuenta se bloquea 5 minutos; al acabar el bloqueo o con un login correcto, los intentos vuelven a cero.
 
-*Qué hay que hacer en el código.* En `server/server.py`:
-- `handle_registro(state, session, datos)`: `check_username`, `check_password_policy`, usuario no existente, `generate_salt`, `derive_key_from_password` y `create_user` con rol `paciente`.
-- `handle_login(state, session, datos)`: comprueba el bloqueo y lo reinicia si ya pasó; `verify_password`; actualiza `intentos` y `bloqueado_hasta`; si acierta, `session["usuario"]` y `session["rol"]`.
-- `handle_logout(state, session, datos)`.
+*Qué hay que hacer en el código.* En `server/server.py`, métodos de `Server` que reciben y devuelven bytes cifrados:
+- `registro(self, cifrado)`: `check_username`, `check_password_policy`, usuario no existente, `generate_salt`, `derive_key_from_password` y `create_user` con rol `paciente`.
+- `login(self, cifrado)`: comprueba el bloqueo y lo reinicia si ya pasó; `verify_password`; actualiza `intentos` y `bloqueado_hasta`; si acierta, `self.sesion = {"usuario", "id", "rol"}` y devuelve el rol.
+- `logout(self, cifrado)`: `self.sesion = None` y `self.canal = None`.
 
-En `tests/test_integration.py` (con `ServerState` de prueba y Argon2id con parámetros bajos): login correcto; contraseña incorrecta; usuario inexistente con el mismo mensaje; bloqueo al quinto fallo; desbloqueo pasados 5 minutos (simulando la hora); registro con contraseña débil.
+En `tests/test_integration.py` (con un `Server` de prueba sobre una base de datos temporal, Argon2id con parámetros bajos y las peticiones por `Connection.enviar`): login correcto; contraseña incorrecta; usuario inexistente con el mismo mensaje; bloqueo al quinto fallo; desbloqueo pasados 5 minutos (simulando la hora); registro con contraseña débil.
 
 ### Adrián
 
@@ -377,19 +375,21 @@ En `tests/test_integration.py` (con `ServerState` de prueba y Argon2id con pará
 
 **1. Log del servidor (§4.4)**
 
-*Qué hay que implementar.* Cada evento del servidor (altas, recetas, consultas del historial, veredictos) se apunta en la tabla `log` con su HMAC encadenado. Lo necesitan `admin.py` hoy y los handlers del día 9.
+*Qué hay que implementar.* Cada evento del servidor (altas, recetas, consultas del historial, veredictos) se apunta en la tabla `log` con su HMAC encadenado. Lo necesitan `admin.py` hoy y los métodos del día 9. Como puede haber varias CLIs abiertas, cada una con su servidor sobre la misma base de datos, leer el último HMAC y escribir la entrada nueva va en una misma transacción: si no, dos procesos podrían encadenar con el mismo HMAC y la cadena se rompería (§8).
 
 *Qué hay que hacer en el código.* En `server/server.py`:
-- `log_event(state, usuario, evento)`: lee el último HMAC (o 32 bytes a cero), `chain_hmac` con `state.log_key` y `add_log_entry`.
+- `Server._log(self, usuario, evento)`: dentro de `BEGIN IMMEDIATE`, lee el último HMAC (o 32 bytes a cero), `chain_hmac` con `self.log_key`, `add_log_entry` y `COMMIT`.
+
+En `tests/test_integration.py`: dos `Server` sobre la misma base de datos escriben entradas alternadas y `verify_chain` sigue cuadrando.
 
 **2. `admin.py` (§2.3)**
 
-*Qué hay que implementar.* Médicos y farmacéuticos no se registran solos: los da de alta el administrador en el equipo del servidor, con el servidor parado (§8). `admin.py` pide la contraseña maestra al arrancar, porque necesita la clave HMAC para registrar las altas en el log. Un médico solo se da de alta con un certificado válido de nuestra CA, y `admin.py` se niega si el certificado no es de la CA, si no está en vigor o si ya hay una cuenta con ese certificado o ese colegiado.
+*Qué hay que implementar.* Médicos y farmacéuticos no se registran solos: los da de alta el administrador en el equipo del servidor (§2.3). `admin.py` pide la contraseña maestra al arrancar, porque necesita la clave HMAC para registrar las altas en el log. Un médico solo se da de alta con un certificado válido de nuestra CA, y `admin.py` se niega si el certificado no es de la CA, si no está en vigor o si ya hay una cuenta con ese certificado o ese colegiado.
 
 *Qué hay que hacer en el código.* En `server/admin.py`, ejecutado como `python -m server.admin`:
-- Al arrancar: `load_server` (día 7) para tener la conexión y `log_key`.
-- `alta_farmaceutico(state, username, password)`: las mismas validaciones y la misma función de hash que el registro, y `log_event`.
-- `alta_medico(state, username, password, cert_pem, ca_cert)`: `verify_certificate`, `colegiado_exists`, `serie_exists`, `create_user` con rol `medico`, `add_certificate` y `log_event`.
+- Al arrancar: `Server.load` (día 7) para tener la conexión y `log_key`. `admin.py` está en el equipo del servidor, así que sí usa sus funciones internas.
+- `alta_farmaceutico(server, username, password)`: las mismas validaciones y la misma función de hash que el registro, y `server._log`.
+- `alta_medico(server, username, password, cert_pem, ca_cert)`: `verify_certificate`, `colegiado_exists`, `serie_exists`, `create_user` con rol `medico`, `add_certificate` y `server._log`.
 - Menú con `argparse` y `getpass` para la contraseña inicial. El certificado de la CA se lee de `server/trust/ca_cert.pem`.
 
 En `tests/test_integration.py`: certificado de otra CA; certificado caducado; colegiado repetido; certificado repetido.
@@ -404,10 +404,10 @@ En `tests/test_integration.py`: certificado de otra CA; certificado caducado; co
 
 *Qué hay que implementar.* Cada receta se guarda cifrada con la DEK. Lo que se cifra es el JSON `{receta, firma}`, para que el farmacéutico pueda volver a verificar la firma. La AAD es `id_receta ‖ username_paciente` en UTF-8 (§4.2): si alguien mueve un cifrado a la fila de otro paciente, el tag falla. Al leer, un registro cuyo tag falla se marca como corrupto, nunca se devuelven datos basura. El paciente solo ve su historial (el servidor usa el usuario de la sesión, no lo que manda el cliente); el médico y el farmacéutico pueden pedir el de cualquier paciente. Al farmacéutico se le envía además la firma y el certificado de cada receta para que la verifique (§2.7). Cada consulta se registra en el log (§2.6).
 
-*Qué hay que hacer en el código.* En `server/server.py`:
-- `store_receta(state, receta: dict, firma: bytes, paciente_id, medico_id)`: JSON con la firma en base64, `symmetric.encrypt` con AAD = `id ‖ username_paciente` y `add_receta`.
-- `load_recetas(state, paciente_id) -> list[dict]`: descifra cada una; si hay `InvalidTag`, `{"id": ..., "corrupta": True}`.
-- `handle_historial(state, session, datos)`: si el rol es `paciente`, usa `session["usuario"]` e ignora lo que venga en `datos`; si es `medico` o `farmaceutico`, usa `datos["paciente"]`. Para el farmacéutico añade a cada receta su firma y el `cert_pem` de la tabla `certificados`. Al final, `log_event` con quién consulta y de qué paciente.
+*Qué hay que hacer en el código.* En `server/server.py`, en `Server`:
+- `_guardar_cifrada(self, receta: dict, firma: bytes, paciente_id, medico_id)`: JSON con la firma en base64, `symmetric.encrypt` con AAD = `id ‖ username_paciente` y `add_receta`.
+- `_cargar_recetas(self, paciente_id) -> list[dict]`: descifra cada una; si hay `InvalidTag`, `{"id": ..., "corrupta": True}`.
+- `historial(self, cifrado)`: si el rol es `paciente`, usa `self.sesion["usuario"]` e ignora lo que venga en los datos; si es `medico` o `farmaceutico`, usa `datos["paciente"]`. Para el farmacéutico añade a cada receta su firma y el `cert_pem` de la tabla `certificados`. Al final, `_log` con quién consulta y de qué paciente.
 
 En `tests/test_integration.py`: receta guardada y recuperada; tag cambiado en la base de datos (prueba negativa 3); cifrado movido a otro paciente; paciente que pide el historial de otro (prueba negativa 4).
 
@@ -417,10 +417,11 @@ En `tests/test_integration.py`: receta guardada y recuperada; tag cambiado en la
 
 *Qué hay que implementar.* Al recibir una receta, el servidor hace las seis comprobaciones de §2.5: certificado de la CA y en vigor; que es el de la cuenta del médico de la sesión y que el médico y el número de serie de la receta coinciden con él; firma sobre el JSON canónico; ID no repetido; paciente existente con rol paciente; fecha de emisión actual (con un margen de unos minutos) y caducidad posterior. Solo entonces la guarda y lo apunta en el log encadenado. El veredicto del farmacéutico también va al log.
 
-*Qué hay que hacer en el código.* En `server/server.py`:
-- `handle_crear_receta(state, session, datos)`: `verify_certificate`, comparar el certificado con `get_certificate(medico_id)` y el médico y la serie de la receta con la sesión y el certificado, `validate_receta`, `check_sign` sobre `canonical_json`, `receta_exists`, paciente existente con rol `paciente`, fecha de emisión actual, `store_receta` y `log_event`. Si algo falla, error con el motivo para el médico.
-- `handle_veredicto(state, session, datos)`: `log_event`.
-- Revisar los roles de `HANDLERS` con la tabla de §1.3.
+*Qué hay que hacer en el código.* En `server/server.py`, en `Server`:
+- `guardar_receta(self, cifrado)`: `_descifrar`, `_requiere_rol("medico")`, `_verificar_receta`, `_guardar_cifrada` y `_log`. Si algo falla, respuesta de error con el motivo para el médico.
+- `_verificar_receta(self, receta, firma, cert_pem) -> str | None`: devuelve el motivo del rechazo o `None`. Hace `verify_certificate`; compara el certificado con `get_certificate(medico_id)` y el médico y la serie de la receta con la sesión y el certificado; llama a `validate_receta`, a `check_sign` sobre `canonical_json` y a `receta_exists`; comprueba que el paciente existe con rol `paciente` y que la fecha de emisión es la actual. Es privado y solo lo llama `guardar_receta`: no hay un "comprobar" público aparte, para que un cliente modificado no pueda saltárselo (§2.5).
+- `veredicto(self, cifrado)`: `_requiere_rol("farmaceutico")` y `_log`.
+- Revisar la comprobación de rol de cada método con la tabla de §1.3.
 
 En `tests/test_integration.py`: receta con la dosis cambiada tras firmar (prueba negativa 2); certificado de otro médico; médico de la receta distinto del de la sesión; ID repetido; fecha de emisión antigua; farmacéutico que intenta crear una receta.
 
@@ -434,36 +435,42 @@ En `tests/test_integration.py`: receta con la dosis cambiada tras firmar (prueba
 
 ### Pablo
 
-**Cliente: inicio y médico (§1.2, §2.1, §2.3, §2.5)**
+**Login y CLI del médico (§1.2, §2.1, §2.3, §2.5)**
 
-*Qué hay que implementar.* El cliente lee la clave pública del servidor de `client/trust/`, conecta, hace el handshake y, si la firma del servidor no es válida, se cierra. El menú de inicio permite registrarse, iniciar sesión y dar de alta un médico: este genera su par de claves en local, sin conectar con el servidor, las guarda en su keystore y escribe la CSR para llevarla a la CA (todo en `client/data/`). El médico crea una receta, desbloquea su keystore con la frase de paso, firma el JSON canónico y la envía con su certificado.
+*Qué hay que implementar.* Cada rol tiene su CLI. Al arrancar, carga el servidor, lee la clave pública del servidor de `client/trust/` y hace el handshake con `Connection` (día 8); si la firma del servidor no es válida, se cierra. El login comprueba que el rol que devuelve el servidor es el de esa CLI. La CLI del médico permite, sin sesión, dar de alta un médico: genera su par de claves en local, sin llamar al servidor, las guarda en su keystore y escribe la CSR para llevarla a la CA (todo en `client/data/`). Con sesión, el médico crea una receta, desbloquea su keystore con la frase de paso, firma el JSON canónico y la envía con su certificado.
 
 *Qué hay que hacer en el código.*
-- `client/main.py`, ejecutado como `python -m client.main`:
-  - `connect(host, port) -> (sock, SecureChannel)`: `client_hello`, `verify_server_hello` con `client/trust/server_public.pem`, `derive_session_keys` y `client_channel`.
-  - `request(sock, channel, tipo, **datos) -> dict`: `make_request`, `encrypt_message`, `send_frame`, `recv_frame`, `decrypt_message` y `json.loads`.
-  - Menú de inicio: registro (con `check_password_policy` antes de enviar), login y alta de médico (`generate_private_public_key`, `save_keystore`, `create_csr` y escritura de la CSR en `client/data/`). Tras el login, llama al menú del rol.
-- `client/doctor.py`:
-  - `crear_receta(...)`: pide los campos, `new_receta` (con la serie del certificado de `client/data/`), `load_keystore` con `getpass`, `sign(canonical_json(receta))` y envía `CREAR_RECETA` con receta, firma y certificado.
-  - `ver_historial(...)`: envía `HISTORIAL` con el paciente.
+- `client/connection.py`:
+  - `login(conn, server, rol_esperado) -> bool`: pide usuario y contraseña con `getpass`, `conn.enviar(server.login, ...)`. Si el rol devuelto no es `rol_esperado`, `conn.enviar(server.logout)` y aviso.
+  - `leer_clave_servidor()`: lee `client/trust/server_public.pem` con `public_key_from_pem`.
+- `client/doctor.py`, ejecutado como `python -m client.doctor`:
+  - `main()`: `Server.load`, `Connection` y menú sin sesión (alta de médico, iniciar sesión, salir).
+  - `alta_medico()`: `generate_private_public_key`, `save_keystore`, `create_csr` y escritura de la CSR en `client/data/`.
+  - `menu(conn, server)`: crear receta, ver historial y cerrar sesión. Al cerrar sesión, un `Connection` nuevo (handshake nuevo) para la siguiente.
+  - `crear_receta(conn, server)`: pide los campos, `new_receta` (con la serie del certificado de `client/data/`), `load_keystore` con `getpass`, `sign(canonical_json(receta))` y `conn.enviar(server.guardar_receta, receta=..., firma=..., cert=...)`. Muestra "Receta guardada" o el motivo del error.
+  - `ver_historial(conn, server)`: `conn.enviar(server.historial, paciente=...)`.
 
 ### Adrián
 
-**Cliente: paciente y farmacéutico (§2.6, §2.7)**
+**CLIs del paciente y del farmacéutico (§1.2, §2.2, §2.6, §2.7)**
 
-*Qué hay que implementar.* El paciente ve su historial. El farmacéutico ve el historial de un paciente y su cliente verifica cada receta automáticamente en su propio equipo, sin fiarse del servidor (§2.7): certificado firmado por la CA y en vigor en la fecha de emisión; número de serie y médico de la receta iguales a los del certificado; paciente de la receta igual al pedido; firma válida con la clave del certificado; receta sin caducar. Muestra OK o ERROR con el motivo y manda el veredicto al servidor.
+*Qué hay que implementar.* Cada CLI arranca igual que la del médico (`Server.load`, `Connection` y `login` con su rol). El paciente se registra desde su CLI y ve su historial. El farmacéutico ve el historial de un paciente y su cliente verifica cada receta automáticamente en su propio equipo, sin fiarse del servidor (§2.7): certificado firmado por la CA y en vigor en la fecha de emisión; número de serie y médico de la receta iguales a los del certificado; paciente de la receta igual al pedido; firma válida con la clave del certificado; receta sin caducar. Muestra OK o ERROR con el motivo y manda el veredicto al servidor.
 
 *Qué hay que hacer en el código.*
-- `client/patient.py`: `menu(sock, channel)` y `ver_historial(...)`, que marca las recetas corruptas.
-- `client/pharmacist.py`:
-  - `menu(sock, channel)` y `ver_historial(...)`, que envía `HISTORIAL` y verifica cada receta recibida.
+- `client/patient.py`, ejecutado como `python -m client.patient`:
+  - `main()`: menú sin sesión (registrarse, iniciar sesión, salir).
+  - `registro(conn, server)`: `check_username` y `check_password_policy` antes de enviar, y `conn.enviar(server.registro, ...)`.
+  - `menu(conn, server)` y `ver_historial(conn, server)`: `conn.enviar(server.historial)`, sin paciente. Marca las recetas corruptas.
+- `client/pharmacist.py`, ejecutado como `python -m client.pharmacist`:
+  - `main()`: menú sin sesión (iniciar sesión, salir).
+  - `menu(conn, server)` y `ver_historial(conn, server)`: `conn.enviar(server.historial, paciente=...)` y verifica cada receta recibida.
   - `verificar_receta(receta, firma, cert_pem, ca_cert, paciente_pedido) -> tuple[bool, str]`: `verify_certificate(cert, ca_cert, now=fecha_emision)`, serie y médico contra el certificado, paciente contra el pedido, `check_sign(cert.public_key(), canonical_json(receta), firma)` y fecha de caducidad. Devuelve el motivo si falla.
-  - `enviar_veredicto(...)`.
+  - `enviar_veredicto(conn, server, ...)`: `conn.enviar(server.veredicto, ...)`.
   - Se carga `client/trust/ca_cert.pem` al arrancar.
 
 ### Juntos
 
-Por la noche, demostración completa: init de la CA y del servidor, alta de médico y farmacéutico, registro de paciente, receta creada, historial y verificación en la farmacia. El servidor atiende a un cliente cada vez: cerrad un cliente antes de abrir el siguiente.
+Por la noche, demostración completa: init de la CA y del servidor, alta de médico y farmacéutico, registro de paciente desde `client.patient`, receta creada desde `client.doctor`, historial y verificación en `client.pharmacist`.
 
 ---
 
@@ -471,16 +478,16 @@ Por la noche, demostración completa: init de la CA y del servidor, alta de méd
 
 ### Pablo
 
-- `tests/test_integration.py`: cada rol intenta lo que no le toca; registro de la base de datos manipulado; log manipulado (`verify_chain` lo detecta).
+- `tests/test_integration.py`: cada rol intenta lo que no le toca; registro de la base de datos manipulado; log manipulado (`verify_chain` lo detecta); prueba negativa 8: el mismo cifrado pasado dos veces a `server.guardar_receta` da `ReplayError` y uno con un byte cambiado da `InvalidTag`, sin que se guarde la receta en ningún caso.
 - `client/`: logs de depuración con `logging` que digan el algoritmo y la longitud de clave usados (por ejemplo "AES-256-GCM, clave de 256 bits"), nunca claves, contraseñas ni datos de recetas.
 - Revisar todos los `except` del código de Adrián: ninguno vacío, ninguno que se trague un `InvalidTag` o un `InvalidSignature` y siga como si nada.
 
 ### Adrián
 
-- `tests/test_integration.py`: receta reenviada (mismo ID); en la farmacia, certificado que no estaba en vigor en la fecha de emisión; receta de otro paciente; firma de una receta pegada a otra; servidor falso en el handshake (prueba negativa 5).
+- `tests/test_integration.py`: receta reenviada (mismo ID); en la farmacia, certificado que no estaba en vigor en la fecha de emisión; receta de otro paciente; firma de una receta pegada a otra; servidor falso en el handshake (prueba negativa 5: un `Server` cargado con otra clave de firma, y `Connection` debe lanzar `HandshakeError`).
 - `server/`: logs de depuración con el mismo criterio.
 - Revisar todos los `except` del código de Pablo.
-- `README.md`: instalación, `init` de la CA y del servidor, copia a `client/trust/` y `server/trust/`, `admin.py` con el servidor parado, lanzamiento con `python -m` desde la raíz y tests (§9).
+- `README.md`: instalación, `init` de la CA y del servidor, copia a `client/trust/` y `server/trust/`, `admin.py`, lanzamiento de las tres CLIs con `python -m` desde la raíz y tests (§9).
 
 ### Juntos
 
@@ -503,8 +510,8 @@ En la memoria cada uno redacta lo que programó el otro; por eso está cruzado.
 
 ### Adrián
 
-- Memoria: autenticación, canal seguro, firma digital y keystore.
-- Diagramas de arquitectura y del flujo de la receta.
+- Memoria: autenticación, canal seguro (con la conexión simulada de §2.1 y por qué solo pasan bytes), firma digital y keystore.
+- Diagramas de arquitectura (tres CLIs con el servidor dentro) y del flujo de la receta (`crear_receta` → `enviar` → `guardar_receta`).
 - Limitaciones (§8), librerías e instalación (§9).
 
 ### Juntos
@@ -524,22 +531,3 @@ No se escribe código: solo se arreglan fallos.
 El ensayo de la defensa y las preguntas mutuas quedan para después de la entrega.
 
 ---
-
-## Decisiones del día 1
-
-| # | Decisión | Estado |
-|---|---|---|
-| 1 | Aprobar `DocVault_plan.md` y quitar "(pendiente de decidir)" de §4.2 | Aprobada (17 nov) |
-| 2 | Carpeta `common/` (añadida a §6) | Aprobada |
-| 3 | La clave pública del servidor y el certificado de la CA vienen con el cliente, en `client/trust/`. `init` los exporta y se copian ahí | Aprobada |
-| 4 | El servidor arranca con una contraseña maestra (§4.7). Su sal se guarda en la tabla `claves_servidor` | Aprobada |
-| 5 | Nonce del canal: `IV ⊕ contador`, como dice §4.5. Hace falta una función nueva en `symmetric.py` que acepte el nonce (tarea de Pablo del día 5) | Aprobada |
-| 6 | Formato de los mensajes: 4 bytes de longitud y JSON con campo `tipo` | Aprobada |
-| 7 | `N_C` y `N_S` del handshake: 32 bytes | Aprobada |
-| 8 | Política de contraseñas: mínimo 12 caracteres con mayúscula, minúscula y dígito | Aprobada |
-| 9 | Bloqueo tras 5 intentos: 5 minutos | Aprobada |
-| 10 | La firma se guarda junto a la receta: lo que se cifra es un JSON `{receta, firma}`. La firma va fuera de la receta, no como un campo suyo | Aprobada |
-| 11 | En el certificado, el nombre va en `commonName` y el número de colegiado en `serialNumber` del sujeto | Aprobada |
-| 12 | Servidor iterativo, sin hilos: atiende a un cliente cada vez | Aprobada. Apuntada como limitación en §8 |
-
-Las aprobadas ya están pasadas a `DocVault_plan.md` (17 de noviembre). Decidido además: al acabar el bloqueo los intentos vuelven a cero (§2.4) y los scripts se lanzan desde la raíz con `python -m` (§9). El tag de GCM se guarda pegado al final del cifrado, en la columna `cifrado` (§5). La AAD del canal es la cabecera del marco (longitud + contador), sin el tipo, que va cifrado dentro del JSON (§4.5). Todas las decisiones están aprobadas y el plan está cerrado.
