@@ -66,6 +66,20 @@ class TestCSR(unittest.TestCase):
         # ...pero la firma ya no vale: la CA no puede emitir con esta CSR
         self.assertFalse(certificates.verify_csr(csr_falsa))
 
+    # Caso invalido (firma de la CSR cambiada, los datos siguen igual)
+    def test_csr_firma_cambiada(self):
+        # Paso la CSR a bytes DER, la firma va al final
+        csr_der = bytearray(self.csr.public_bytes(Encoding.DER))
+        self.assertTrue(csr_der.endswith(self.csr.signature))
+
+        # Cambio el ultimo bit (de la firma) y la vuelvo a cargar
+        csr_der[-1] ^= 0x01
+        csr_falsa = x509.load_der_x509_csr(bytes(csr_der))
+
+        # El sujeto no ha cambiado, pero la firma ya no vale
+        self.assertEqual(csr_falsa.subject, self.csr.subject)
+        self.assertFalse(certificates.verify_csr(csr_falsa))
+
 
 class TestCertificateCA(unittest.TestCase):
     def setUp(self):
@@ -217,6 +231,18 @@ class TestEmisionVerificacion(unittest.TestCase):
             certificates.issue_certificate(
                 csr_manipulada, self.ca_cert, self.ca_private_key
             )
+
+    # Caso invalido (fecha sin zona horaria, tiene que dar CertificateError y no TypeError)
+    def test_now_sin_zona_horaria(self):
+        # Fecha dentro de la validez pero sin tzinfo, como si viniera mal parseada del JSON
+        dentro_de_un_mes = datetime.now() + timedelta(days=30)
+        self.assertIsNone(dentro_de_un_mes.tzinfo)
+
+        with self.assertRaises(certificates.CertificateError) as contexto:
+            certificates.verify_certificate(
+                self.cert, self.ca_cert, now=dentro_de_un_mes
+            )
+        self.assertEqual(str(contexto.exception), "fecha sin zona horaria")
 
 
 if __name__ == "__main__":

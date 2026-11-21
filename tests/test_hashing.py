@@ -120,6 +120,16 @@ class TestIntegridad(unittest.TestCase):
     def test_tag_vacio(self):
         self.assertFalse(verify_hmac(self.key, self.message, b""))
 
+    # Caso invalido (el tag valido de un mensaje no sirve para otro mensaje)
+    def test_tag_de_otro_mensaje(self):
+        otro_mensaje = "otra entrada del log".encode()
+
+        # Control: con su propio mensaje el tag si vale
+        self.assertTrue(verify_hmac(self.key, self.message, self.tag))
+
+        # Con otro mensaje no
+        self.assertFalse(verify_hmac(self.key, otro_mensaje, self.tag))
+
 
 class TestArgon2id(unittest.TestCase):
     def setUp(self):
@@ -393,6 +403,18 @@ class TestCadenaLog(unittest.TestCase):
         cadena = self._build_chain(self.key, self.entradas)
         otra_clave = secrets.token_bytes(32)
         self.assertEqual(hashing.verify_chain(otra_clave, cadena), 0)
+
+    # Caso invalido (la entrada esta intacta pero su hmac guardado esta cambiado)
+    def test_hmac_guardado_cambiado(self):
+        cadena = self._build_chain(self.key, self.entradas)
+
+        # Paso el hmac de la entrada 1 a bytearray, cambio el primer bit y lo vuelvo a meter
+        tag = bytearray(cadena[1][1])
+        tag[0] ^= 0x01
+        cadena[1] = (cadena[1][0], bytes(tag))
+
+        # La entrada 0 sigue bien, la rota es la 1
+        self.assertEqual(hashing.verify_chain(self.key, cadena), 1)
 
 
 class TestHKDF(unittest.TestCase):

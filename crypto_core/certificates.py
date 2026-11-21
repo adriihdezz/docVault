@@ -118,6 +118,10 @@ def verify_certificate(
     if now is None:
         now = datetime.now(timezone.utc)
 
+    # Una fecha sin zona horaria no se puede comparar con las del certificado (UTC)
+    if now.tzinfo is None:
+        raise CertificateError("fecha sin zona horaria")
+
     # 1. El emisor del certificado tiene que ser la CA que se nos da
     if cert.issuer != ca_cert.subject:
         raise CertificateError("emisor desconocido")
