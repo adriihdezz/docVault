@@ -191,6 +191,27 @@ class TestServerKeys(unittest.TestCase):
         with self.assertRaises(InvalidTag):
             unwrap_dek(envuelta, kek)
 
+    # (Revision cruzada de Adrián) Test negativo nuevo: nonce de la DEK envuelta
+    # cambiado. La fila "dek" de claves_servidor guarda nonce y cifrado, y los
+    # tests de arriba solo atacaban el cifrado. Si alguien (o una migracion
+    # torpe) toca solo la columna del nonce, con otro nonce valido de 12 bytes,
+    # el tag ya no cuadra y el servidor no puede desenvolver la DEK ni con la
+    # contraseña maestra buena. Eso es lo correcto: mejor no arrancar que
+    # arrancar con una DEK falsa
+    def test_nonce_dek_envuelta_cambiado(self):
+        kek = self._kek(self.password)
+        envuelta = wrap_dek(self.dek, kek)
+
+        # Control: tal como se envolvio, la DEK se desenvuelve bien
+        self.assertEqual(unwrap_dek(envuelta, kek), self.dek)
+
+        # Otro nonce valido de 12 bytes (la columna "nonce" corrupta en la BD)
+        envuelta["nonce"] = os.urandom(12)
+
+        # InvalidTag: el tag se calculo con el nonce original
+        with self.assertRaises(InvalidTag):
+            unwrap_dek(envuelta, kek)
+
 
 if __name__ == "__main__":
     unittest.main()
