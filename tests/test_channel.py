@@ -1,3 +1,4 @@
+import os
 import unittest
 
 from crypto_core import asymmetric, channel
@@ -91,6 +92,109 @@ class TestHandshake(unittest.TestCase):
         for mal in (hello + b"x", hello[:-1], b""):
             with self.assertRaises(ValueError):
                 channel.server_hello(self.server_key, mal)
+
+
+class TestVerifyServerHello(unittest.TestCase):
+    def setUp(self):
+        # La clave a largo plazo del servidor y su respuesta a un hello real
+        self.server_key, self.server_public = asymmetric.generate_private_public_key()
+        _, self.hello = channel.client_hello()
+        _, self.reply = channel.server_hello(self.server_key, self.hello)
+
+    # --- Positivos ---
+
+    # La respuesta buena verifica sin lanzar nada
+    def test_verificar_respuesta_valida(self):
+        channel.verify_server_hello(self.server_public, self.hello, self.reply)
+
+    # --- Negativos ---
+
+    # Un byte cambiado en yB: el acta rearmada ya no es la que se firmo
+    def test_reply_yb_cambiado(self):
+        reply = bytearray(self.reply)
+        reply[0] ^= 0x01
+        with self.assertRaises(channel.HandshakeError):
+            channel.verify_server_hello(self.server_public, self.hello, bytes(reply))
+
+    # Un byte cambiado en N_S: el acta cambia igual
+    def test_reply_ns_cambiado(self):
+        reply = bytearray(self.reply)
+        reply[channel.TAMANO_Y] ^= 0x01
+        with self.assertRaises(channel.HandshakeError):
+            channel.verify_server_hello(self.server_public, self.hello, bytes(reply))
+
+    # Respuesta truncada: no llega ni a tener yB y N_S enteros
+    def test_reply_demasiado_corto(self):
+        with self.assertRaises(channel.HandshakeError):
+            channel.verify_server_hello(self.server_public, self.hello, b"corta")
+
+    # Servidor falso: firma con OTRA clave, con la clave publica del
+    # servidor de verdad no verifica nunca
+    def test_servidor_falso(self):
+        clave_falsa, _ = asymmetric.generate_private_public_key()
+        _, reply_falsa = channel.server_hello(clave_falsa, self.hello)
+        with self.assertRaises(channel.HandshakeError):
+            channel.verify_server_hello(self.server_public, self.hello, reply_falsa)
+
+
+class TestClavesSesion(unittest.TestCase):
+    def setUp(self):
+        # Handshake de verdad: el servidor responde con una clave cualquiera
+        server_key, _ = asymmetric.generate_private_public_key()
+        self.priv_cliente, self.hello = channel.client_hello()
+        self.priv_servidor, self.reply = channel.server_hello(server_key, self.hello)
+
+        self.n_c = self.hello[channel.TAMANO_Y :]
+        self.n_s = self.reply[channel.TAMANO_Y : channel.REPLY_MIN]
+
+        # Cada lado carga la clave publica del otro y calcula el secreto
+        pub_servidor = asymmetric.public_key_from_bytes(self.reply[: channel.TAMANO_Y])
+        pub_cliente = asymmetric.public_key_from_bytes(self.hello[: channel.TAMANO_Y])
+        self.secreto_cliente = asymmetric.calculate_shared_secret(
+            self.priv_cliente, pub_servidor
+        )
+        self.secreto_servidor = asymmetric.calculate_shared_secret(
+            self.priv_servidor, pub_cliente
+        )
+
+    # --- Positivos ---
+
+    # Ambos lados derivan exactamente las mismas claves: misma sal y mismo
+    # secreto ECDH en los dos
+    def test_ambos_lados_iguales(self):
+        self.assertEqual(self.secreto_cliente, self.secreto_servidor)
+
+        claves_cliente = channel.derive_session_keys(
+            self.secreto_cliente, self.n_c, self.n_s
+        )
+        claves_servidor = channel.derive_session_keys(
+            self.secreto_servidor, self.n_c, self.n_s
+        )
+        self.assertEqual(claves_cliente, claves_servidor)
+
+    # Las cuatro piezas con sus tamanos: clave 32 (AES-256) e IV 12 (GCM)
+    def test_estructura_de_las_claves(self):
+        claves = channel.derive_session_keys(self.secreto_cliente, self.n_c, self.n_s)
+
+        self.assertEqual(len(claves["c2s_key"]), 32)
+        self.assertEqual(len(claves["c2s_iv"]), 12)
+        self.assertEqual(len(claves["s2c_key"]), 32)
+        self.assertEqual(len(claves["s2c_iv"]), 12)
+
+        # Y un sentido no reutiliza la clave del otro, ni la IV
+        self.assertNotEqual(claves["c2s_key"], claves["s2c_key"])
+        self.assertNotEqual(claves["c2s_iv"], claves["s2c_iv"])
+
+    # --- Negativos ---
+
+    # Con otros nonces (otro handshake) las claves cambian aunque el secreto
+    # ECDH fuera el mismo: las claves estan atadas a ESTE handshake
+    def test_otro_handshake_otras_claves(self):
+        claves_1 = channel.derive_session_keys(self.secreto_cliente, self.n_c, self.n_s)
+        claves_2 = channel.derive_session_keys(
+            self.secreto_cliente, self.n_c, os.urandom(32)
+        )
+        self.assertNotEqual(claves_1, claves_2)
 
 
 if __name__ == "__main__":

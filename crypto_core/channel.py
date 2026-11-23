@@ -2,7 +2,7 @@ import os
 
 from cryptography.hazmat.primitives.asymmetric import ec
 
-from crypto_core import asymmetric
+from crypto_core import asymmetric, hashing
 
 # ==================== Constantes del protocolo (§4.5) ====================
 
@@ -18,6 +18,13 @@ TAMANO_NONCE = 32
 
 # client_hello = yA || N_C (97 bytes)
 HELLO_LEN = TAMANO_Y + TAMANO_NONCE
+
+# reply = yB || N_S || firma: lo minimo antes de la firma son otros 97 bytes
+REPLY_MIN = TAMANO_Y + TAMANO_NONCE
+
+
+class HandshakeError(Exception):
+    """El servidor no es quien dice ser: el handshake no verifica."""
 
 
 # ==================== Transcript del handshake (§4.5) ====================
@@ -68,3 +75,51 @@ def server_hello(
     firma = asymmetric.sign(server_signing_key, transcript(yA, yB, n_c, n_s))
 
     return private_key, yB + n_s + firma
+
+
+# ==================== Verificacion del servidor (§4.5, paso 3) ====================
+
+
+# El cliente comprueba que la respuesta la firmo de verdad el servidor cuya
+# clave publica tiene en trust/. Si todo cuadra no devuelve nada; si no,
+# HandshakeError y quien llama corta la conexion sin seguir
+def verify_server_hello(
+    server_public_key: ec.EllipticCurvePublicKey, hello: bytes, reply: bytes
+) -> None:
+    # reply = yB || N_S || firma: sin los primeros 97 bytes no hay ni que cortar
+    if len(reply) < REPLY_MIN:
+        raise HandshakeError("respuesta del servidor demasiado corta")
+
+    # El cliente rearma el acta con su propio hello (el yA y N_C que el envio)
+    # y los yB y N_S que vienen en la respuesta
+    yA = hello[:TAMANO_Y]
+    n_c = hello[TAMANO_Y:]
+    yB = reply[:TAMANO_Y]
+    n_s = reply[TAMANO_Y:REPLY_MIN]
+    firma = reply[REPLY_MIN:]
+
+    acta = transcript(yA, yB, n_c, n_s)
+
+    # Solo la clave privada del servidor de verdad firma un acta asi.
+    # Un servidor falso firma con otra clave y no verifica; una respuesta
+    # vieja trae una firma buena pero de otros N_C y N_S, y tampoco cuadra
+    if not asymmetric.check_sign(server_public_key, acta, firma):
+        raise HandshakeError("la firma del servidor no verifica")
+
+
+# ==================== Claves de sesion (§4.5, paso 4) ====================
+
+
+# Del secreto ECDH (igual en los dos lados) salen las claves del canal:
+# clave y IV distintos para cada sentido. Un solo HKDF de 88 bytes,
+# sal = los nonces de los dos (las claves quedan atadas a ESTE handshake)
+# e info = "channel" (separacion de dominios, como storage-kek o log-hmac)
+def derive_session_keys(shared_secret: bytes, n_c: bytes, n_s: bytes) -> dict:
+    derivado = hashing.hkdf_derive(shared_secret, n_c + n_s, b"channel", length=88)
+
+    return {
+        "c2s_key": derivado[0:32],    # cliente -> servidor
+        "c2s_iv": derivado[32:44],
+        "s2c_key": derivado[44:76],   # servidor -> cliente
+        "s2c_iv": derivado[76:88],
+    }
