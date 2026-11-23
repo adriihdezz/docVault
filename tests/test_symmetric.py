@@ -1,5 +1,6 @@
 """Tests de crypto_core/symmetric.py (AES-256-GCM)"""
 
+import os
 import unittest
 
 from cryptography.exceptions import InvalidTag
@@ -36,6 +37,57 @@ class TestCifrado(unittest.TestCase):
         # Como el cifrado de AES-GCM es no determinista, no tienen que salir iguales los cifrados con mismos datos
         self.assertNotEqual(r1["nonce"], r2["nonce"])
         self.assertNotEqual(r1["ciphertext"], r2["ciphertext"])
+
+
+class TestCifradoConNonce(unittest.TestCase):
+    """encrypt_with_nonce: el nonce lo pone quien llama (en el canal, IV xor contador)."""
+
+    def setUp(self):
+        self.clave = symmetric.generate_key()
+        self.texto = b"Mensaje del canal con nonce dado"
+        self.aad = b"longitud y contador"
+        self.nonce = os.urandom(12)
+
+    def test_longitudes(self):
+        """GCM no añade relleno: el ciphertext mide lo que el texto y el tag 16 bytes."""
+        resultado = symmetric.encrypt_with_nonce(
+            self.clave, self.nonce, self.texto, self.aad
+        )
+        self.assertEqual(len(resultado["ciphertext"]), len(self.texto))
+        self.assertEqual(len(resultado["tag"]), 16)
+
+    def test_roundtrip(self):
+        """Lo que cifra encrypt_with_nonce lo descifra decrypt, y el nonce devuelto es el dado."""
+        resultado = symmetric.encrypt_with_nonce(
+            self.clave, self.nonce, self.texto, self.aad
+        )
+        # El nonce no se cambia por otro: el receptor lo va a recalcular, no lo recibe
+        self.assertEqual(resultado["nonce"], self.nonce)
+        claro = symmetric.decrypt(
+            self.clave,
+            resultado["nonce"],
+            resultado["ciphertext"],
+            resultado["tag"],
+            self.aad,
+        )
+        self.assertEqual(claro, self.texto)
+
+    def test_determinista(self):
+        """Mismos clave, nonce, texto y AAD dan el mismo resultado (lo contrario de test_nonces_unicos)."""
+        r1 = symmetric.encrypt_with_nonce(self.clave, self.nonce, self.texto, self.aad)
+        r2 = symmetric.encrypt_with_nonce(self.clave, self.nonce, self.texto, self.aad)
+
+        self.assertEqual(r1["ciphertext"], r2["ciphertext"])
+        self.assertEqual(r1["tag"], r2["tag"])
+
+    def test_nonce_longitud_incorrecta(self):
+        """Un nonce que no mide 12 bytes se rechaza con ValueError, por arriba y por abajo."""
+        # Se prueban los dos lados para que una comprobacion tipo len(nonce) < 12 no pase
+        for longitud in (11, 13):
+            with self.subTest(longitud=longitud), self.assertRaises(ValueError):
+                symmetric.encrypt_with_nonce(
+                    self.clave, os.urandom(longitud), self.texto, self.aad
+                )
 
 
 class TestIntegridad(unittest.TestCase):

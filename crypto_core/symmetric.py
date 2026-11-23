@@ -20,6 +20,17 @@ def encrypt(key: bytes, plaintext: bytes, aad: bytes | None = None) -> dict:
     return {"nonce": nonce, "ciphertext": full_cipher[:-16], "tag": full_cipher[-16:]}
 
 
+def encrypt_with_nonce(
+    key: bytes, nonce: bytes, plaintext: bytes, aad: bytes | None = None
+) -> dict:
+    """Cifra con AES-256-GCM usando el nonce dado. Solo para el canal (nonce = IV xor contador)"""
+    if len(nonce) != 12:
+        raise ValueError(f"El nonce debe medir 12 bytes, ha recibido {len(nonce)}")
+    aes = AESGCM(key)
+    full_cipher = aes.encrypt(nonce, plaintext, aad)
+    return {"nonce": nonce, "ciphertext": full_cipher[:-16], "tag": full_cipher[-16:]}
+
+
 def decrypt(
     key: bytes, nonce: bytes, ciphertext: bytes, tag: bytes, aad: bytes | None = None
 ) -> bytes:

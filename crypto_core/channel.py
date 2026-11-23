@@ -2,7 +2,7 @@ import os
 
 from cryptography.hazmat.primitives.asymmetric import ec
 
-from crypto_core import asymmetric, hashing
+from crypto_core import asymmetric, hashing, symmetric
 
 # ==================== Constantes del protocolo (§4.5) ====================
 
@@ -25,6 +25,10 @@ REPLY_MIN = TAMANO_Y + TAMANO_NONCE
 
 class HandshakeError(Exception):
     """El servidor no es quien dice ser: el handshake no verifica."""
+
+
+class ReplayError(Exception):
+    """Llega un mensaje con un contador distinto del esperado: repetido o desordenado."""
 
 
 # ==================== Transcript del handshake (§4.5) ====================
@@ -118,8 +122,89 @@ def derive_session_keys(shared_secret: bytes, n_c: bytes, n_s: bytes) -> dict:
     derivado = hashing.hkdf_derive(shared_secret, n_c + n_s, b"channel", length=88)
 
     return {
-        "c2s_key": derivado[0:32],    # cliente -> servidor
+        "c2s_key": derivado[0:32],  # cliente -> servidor
         "c2s_iv": derivado[32:44],
-        "s2c_key": derivado[44:76],   # servidor -> cliente
+        "s2c_key": derivado[44:76],  # servidor -> cliente
         "s2c_iv": derivado[76:88],
     }
+
+
+# ==================== Canal cifrado (§4.5, paso 5) ====================
+
+# Tamanos del formato de cada mensaje del canal:
+# mensaje = contador (8) || ciphertext || tag (16)
+# AAD     = longitud (4) || contador (8)
+# El nonce de GCM mide 12, asi que el contador se pasa a 12 bytes para el XOR con el IV
+TAMANO_CONTADOR = 8
+TAMANO_LONGITUD = 4
+TAMANO_TAG = 16
+TAMANO_IV = 12
+
+
+class SecureChannel:
+    """Cifra los mensajes que se envian y descifra los que se reciben en una conexion.
+    Cada sentido tiene su clave y su IV (salen de derive_session_keys) y su
+    propio contador, que empieza en 0. nonce = IV xor contador.
+    """
+
+    def __init__(
+        self, send_key: bytes, send_iv: bytes, recv_key: bytes, recv_iv: bytes
+    ):
+        self.send_key = send_key
+        self.recv_key = recv_key
+        self.send_iv = send_iv
+        self.recv_iv = recv_iv
+        self.send_counter: int = 0
+        self.recv_counter: int = 0
+
+    def encrypt_message(self, plaintext: bytes) -> bytes:
+        """Cifra un mensaje con la clave de envio y devuelve contador || ciphertext || tag."""
+        # Genero el nonce ---> send_iv xor contador
+        nonce = (int.from_bytes(self.send_iv, "big") ^ self.send_counter).to_bytes(
+            TAMANO_IV, "big"
+        )
+        # Preparo los AAD --->  longitud del paquete entero (8+len(plaintext)+16 ---> ocupa 4 bytes) || contador (8 bytes)
+        longitud = TAMANO_CONTADOR + len(plaintext) + TAMANO_TAG
+        contador_bytes = self.send_counter.to_bytes(TAMANO_CONTADOR, "big")
+        aad = longitud.to_bytes(TAMANO_LONGITUD, "big") + contador_bytes
+
+        # Cifro el mensaje
+        resultado = symmetric.encrypt_with_nonce(self.send_key, nonce, plaintext, aad)
+
+        # Aumento el contador de envio
+        self.send_counter += 1
+
+        # Devuelvo el paquete: contador (8 bytes) || ciphertext || tag , el nonce no va: el receptor lo recalcula
+        return contador_bytes + resultado["ciphertext"] + resultado["tag"]
+
+    def decrypt_message(self, message: bytes) -> bytes:
+        """Comprueba el contador, descifra con la clave de recepcion y devuelve el texto."""
+        # Separo el contador (primeros 8 bytes) del resto (ciphertext || tag)
+        contador_bytes = message[:TAMANO_CONTADOR]
+        contador = int.from_bytes(contador_bytes, "big")
+
+        # Si el contador no es self.recv_counter -> ReplayError, ANTES de descifrar
+        if contador != self.recv_counter:
+            raise ReplayError(
+                f"Se esperaba el mensaje numero {self.recv_counter} y ha llegado el mensaje numero {contador}"
+            )
+
+        # Saco el nonce = recv_iv xor contador (12 bytes), igual que el emisor con send_iv
+        nonce = (int.from_bytes(self.recv_iv, "big") ^ contador).to_bytes(
+            TAMANO_IV, "big"
+        )
+
+        # Rearmo los AAD ---> len(message) (4 bytes) || contador (8 bytes)
+        aad = len(message).to_bytes(TAMANO_LONGITUD, "big") + contador_bytes
+
+        # Separo ciphertext (lo del medio) y tag (los ultimos 16)
+        ciphertext = message[TAMANO_CONTADOR:-TAMANO_TAG]
+        tag = message[-TAMANO_TAG:]
+
+        # Descifro con la clave de recepcion
+        plaintext = symmetric.decrypt(self.recv_key, nonce, ciphertext, tag, aad)
+
+        # Subo el contador de recepcion cuando todo ha ido bien
+        self.recv_counter += 1
+
+        return plaintext

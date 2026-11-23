@@ -136,6 +136,27 @@ class TestVerifyServerHello(unittest.TestCase):
         with self.assertRaises(channel.HandshakeError):
             channel.verify_server_hello(self.server_public, self.hello, reply_falsa)
 
+    def test_hello_cambiado_por_el_camino(self):
+        """Un atacante cambia el saludo de la CLI: el servidor firma otra acta y la CLI la rechaza."""
+        # Se prueba un byte de yA (meter su clave efimera) y uno de N_C
+        for posicion in (0, channel.TAMANO_Y):
+            with self.subTest(posicion=posicion):
+                hello_cambiado = bytearray(self.hello)
+                hello_cambiado[posicion] ^= 0x01
+                # El servidor de verdad firma con lo que le ha llegado (el hello cambiado)
+                _, reply = channel.server_hello(self.server_key, bytes(hello_cambiado))
+                # La CLI rearma el acta con SU hello, el que envio: ya no cuadra con la firma
+                with self.assertRaises(channel.HandshakeError):
+                    channel.verify_server_hello(self.server_public, self.hello, reply)
+
+    def test_reply_de_otra_conexion(self):
+        """Una respuesta firmada de una conexion anterior no vale en una nueva con otro N_C."""
+        # Conexion nueva: la CLI genera otra clave efimera y otro N_C
+        _, hello_nuevo = channel.client_hello()
+        # El atacante reenvia la respuesta vieja: la firma es buena, pero de otra acta
+        with self.assertRaises(channel.HandshakeError):
+            channel.verify_server_hello(self.server_public, hello_nuevo, self.reply)
+
 
 class TestClavesSesion(unittest.TestCase):
     def setUp(self):
@@ -195,6 +216,68 @@ class TestClavesSesion(unittest.TestCase):
             self.secreto_cliente, self.n_c, os.urandom(32)
         )
         self.assertNotEqual(claves_1, claves_2)
+
+
+class TestSecureChannel(unittest.TestCase):
+    """Canal cifrado: encrypt_message monta contador || ciphertext || tag y decrypt_message lo recupera."""
+
+    def setUp(self):
+        """Canal con claves aleatorias: aqui no hace falta un handshake de verdad."""
+        # Es un solo canal (una conexion), pero cada extremo tiene su propio objeto
+        # SecureChannel: uno seria el del cliente y otro el del servidor. Cada objeto
+        # lleva sus contadores, y las claves van cruzadas: lo que uno envia con la
+        # clave de ida, el otro lo recibe con esa misma clave de ida
+        clave_ida, iv_ida = os.urandom(32), os.urandom(12)
+        clave_vuelta, iv_vuelta = os.urandom(32), os.urandom(12)
+        self.canal_emisor = channel.SecureChannel(
+            clave_ida, iv_ida, clave_vuelta, iv_vuelta
+        )
+        self.canal_receptor = channel.SecureChannel(
+            clave_vuelta, iv_vuelta, clave_ida, iv_ida
+        )
+        self.texto = b"Mensaje de prueba por el canal"
+
+    def test_formato_del_paquete(self):
+        """El paquete mide 8 + len(texto) + 16 y empieza por el contador (0, luego 1)."""
+        p0 = self.canal_emisor.encrypt_message(self.texto)
+        p1 = self.canal_emisor.encrypt_message(self.texto)
+
+        # Contador (8) + ciphertext (igual que el texto, GCM no rellena) + tag (16)
+        self.assertEqual(
+            len(p0), channel.TAMANO_CONTADOR + len(self.texto) + channel.TAMANO_TAG
+        )
+        # Los primeros 8 bytes son el contador en claro: es lo que lee el receptor
+        self.assertEqual(p0[: channel.TAMANO_CONTADOR], (0).to_bytes(8, "big"))
+        self.assertEqual(p1[: channel.TAMANO_CONTADOR], (1).to_bytes(8, "big"))
+
+    def test_roundtrip(self):
+        """Lo que cifra encrypt_message lo descifra decrypt_message y devuelve el texto."""
+        # Varios mensajes seguidos: el receptor va siguiendo el contador del emisor
+        mensajes = [self.texto, b"hola", b""]
+        for i, mensaje in enumerate(mensajes):
+            paquete = self.canal_emisor.encrypt_message(mensaje)
+            self.assertEqual(self.canal_receptor.decrypt_message(paquete), mensaje)
+            # Solo sube el contador de recepcion cuando el mensaje ha llegado bien
+            self.assertEqual(self.canal_receptor.recv_counter, i + 1)
+
+    def test_mismo_texto_paquetes_distintos(self):
+        """El mismo texto enviado dos veces da paquetes distintos: el contador cambia el nonce."""
+        p0 = self.canal_emisor.encrypt_message(self.texto)
+        p1 = self.canal_emisor.encrypt_message(self.texto)
+
+        # Si saliera igual, se estaria reutilizando el nonce (y GCM se rompe)
+        self.assertNotEqual(p0, p1)
+        self.assertNotEqual(
+            p0[channel.TAMANO_CONTADOR :], p1[channel.TAMANO_CONTADOR :]
+        )
+
+    def test_contadores(self):
+        """Cada envio sube el contador de envio en 1; el de recepcion no se toca."""
+        for esperado in range(1, 4):
+            self.canal_emisor.encrypt_message(self.texto)
+            self.assertEqual(self.canal_emisor.send_counter, esperado)
+            # Cada sentido lleva su propia cuenta: enviar no cambia lo que se espera recibir
+            self.assertEqual(self.canal_emisor.recv_counter, 0)
 
 
 if __name__ == "__main__":
