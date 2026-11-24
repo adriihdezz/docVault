@@ -208,3 +208,23 @@ class SecureChannel:
         self.recv_counter += 1
 
         return plaintext
+
+
+# ==================== Canales de cada lado (§4.5, paso 5) ====================
+
+
+# Las claves de sesion son una direccion cada una: cada lado ENVIA con su
+# clave y su IV, y RECIBE con los del sentido contrario. Cruzarlas bien aqui
+# es lo que hace que un mensaje reflejado al que lo envio no descifre
+def client_channel(keys: dict) -> SecureChannel:
+    # El cliente envia con las de cliente->servidor y recibe con las otras
+    return SecureChannel(
+        keys["c2s_key"], keys["c2s_iv"], keys["s2c_key"], keys["s2c_iv"]
+    )
+
+
+def server_channel(keys: dict) -> SecureChannel:
+    # El servidor, al reves: envia con s2c y recibe con c2s
+    return SecureChannel(
+        keys["s2c_key"], keys["s2c_iv"], keys["c2s_key"], keys["c2s_iv"]
+    )

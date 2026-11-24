@@ -1,6 +1,8 @@
 import os
 import unittest
 
+from cryptography.exceptions import InvalidTag
+
 from crypto_core import asymmetric, channel
 
 # Lo pruebo asi python -m unittest tests.test_channel -v
@@ -278,6 +280,109 @@ class TestSecureChannel(unittest.TestCase):
             self.assertEqual(self.canal_emisor.send_counter, esperado)
             # Cada sentido lleva su propia cuenta: enviar no cambia lo que se espera recibir
             self.assertEqual(self.canal_emisor.recv_counter, 0)
+
+
+class TestHandshakeCompleto(unittest.TestCase):
+    """El canal de principio a fin (control del dia 6): saludo, verificacion,
+    claves de sesion y mensajes cifrados en los dos sentidos."""
+
+    def setUp(self):
+        # Handshake entero, con la verificacion del servidor incluida
+        server_key, self.server_public = asymmetric.generate_private_public_key()
+
+        self.priv_cliente, hello = channel.client_hello()
+        self.priv_servidor, reply = channel.server_hello(server_key, hello)
+        channel.verify_server_hello(self.server_public, hello, reply)
+
+        # Cada lado carga la clave publica del otro y calcula el mismo secreto
+        pub_servidor = asymmetric.public_key_from_bytes(reply[: channel.TAMANO_Y])
+        pub_cliente = asymmetric.public_key_from_bytes(hello[: channel.TAMANO_Y])
+        secreto_cliente = asymmetric.calculate_shared_secret(self.priv_cliente, pub_servidor)
+        secreto_servidor = asymmetric.calculate_shared_secret(self.priv_servidor, pub_cliente)
+
+        n_c = hello[channel.TAMANO_Y :]
+        n_s = reply[channel.TAMANO_Y : channel.REPLY_MIN]
+
+        # Cada lado monta su canal con las claves cruzadas correctas
+        self.canal_cliente = channel.client_channel(
+            channel.derive_session_keys(secreto_cliente, n_c, n_s)
+        )
+        self.canal_servidor = channel.server_channel(
+            channel.derive_session_keys(secreto_servidor, n_c, n_s)
+        )
+
+    # Positivo: mensajes en los DOS sentidos, que es lo que cruza las claves
+    def test_ida_y_vuelta(self):
+        paquete = self.canal_cliente.encrypt_message(b"hola servidor")
+        self.assertEqual(self.canal_servidor.decrypt_message(paquete), b"hola servidor")
+
+        respuesta = self.canal_servidor.encrypt_message(b"hola cliente")
+        self.assertEqual(self.canal_cliente.decrypt_message(respuesta), b"hola cliente")
+
+    # Positivo: una conversacion de varios mensajes alternando sentidos
+    def test_conversacion_de_varios_mensajes(self):
+        for i in range(3):
+            ida = ("pregunta " + str(i)).encode()
+            vuelta = ("respuesta " + str(i)).encode()
+
+            self.assertEqual(
+                self.canal_servidor.decrypt_message(self.canal_cliente.encrypt_message(ida)),
+                ida,
+            )
+            self.assertEqual(
+                self.canal_cliente.decrypt_message(self.canal_servidor.encrypt_message(vuelta)),
+                vuelta,
+            )
+
+        # Y los contadores de cada lado subieron lo que les toca
+        self.assertEqual(self.canal_cliente.send_counter, 3)
+        self.assertEqual(self.canal_cliente.recv_counter, 3)
+        self.assertEqual(self.canal_servidor.send_counter, 3)
+        self.assertEqual(self.canal_servidor.recv_counter, 3)
+
+
+class TestAntiReplay(TestHandshakeCompleto):
+    """Negativos de la capa del canal: manipulaciones de los mensajes cifrados."""
+
+    # Replay de verdad: el mismo paquete llega dos veces. La segunda, el
+    # receptor ya espera el contador 1 y el paquete trae el 0
+    def test_mensaje_repetido(self):
+        paquete = self.canal_cliente.encrypt_message(b"hola")
+        self.canal_servidor.decrypt_message(paquete)
+
+        with self.assertRaises(channel.ReplayError):
+            self.canal_servidor.decrypt_message(paquete)
+
+    # Un byte del paquete cambiado (el tag es lo ultimo): el contador cuadra
+    # pero el tag salta. Nunca se devuelven datos basura
+    def test_mensaje_modificado(self):
+        paquete = bytearray(self.canal_cliente.encrypt_message(b"hola"))
+        paquete[-1] ^= 0x01
+
+        with self.assertRaises(InvalidTag):
+            self.canal_servidor.decrypt_message(bytes(paquete))
+
+    # Dos mensajes en orden inverso: el segundo llega cuando el receptor
+    # espera el primero. Se rechaza el desordenado, y el bueno sigue valiendo
+    def test_orden_inverso(self):
+        paquete_1 = self.canal_cliente.encrypt_message(b"primero")  # contador 0
+        paquete_2 = self.canal_cliente.encrypt_message(b"segundo")  # contador 1
+
+        # El receptor espera el 0 y ha llegado el 1: replay o desorden
+        with self.assertRaises(channel.ReplayError):
+            self.canal_servidor.decrypt_message(paquete_2)
+
+        # El mensaje esperado (el 0) si que se acepta despues del rechazo
+        self.assertEqual(self.canal_servidor.decrypt_message(paquete_1), b"primero")
+
+    # Reflejo: el atacante devuelve al emisor su propio mensaje. El contador
+    # cuadra (los dos esperan el 0), pero descifrar con la clave del otro
+    # sentido es imposible: un sentido jamas descifra lo que el mismo envio
+    def test_mensaje_reflejado(self):
+        paquete = self.canal_cliente.encrypt_message(b"hola")
+
+        with self.assertRaises(InvalidTag):
+            self.canal_cliente.decrypt_message(paquete)
 
 
 if __name__ == "__main__":
