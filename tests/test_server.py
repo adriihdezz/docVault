@@ -169,6 +169,27 @@ class TestServerLoad(unittest.TestCase):
                 **PARAMS_TEST,
             )
 
+    # Un atacante cambia un bit de la DEK envuelta en disco: con la contraseña buena, el tag no cuadra
+    def test_load_dek_manipulada_no_arranca(self):
+        # Hago de atacante: abro la BD y leo la DEK envuelta
+        conn = db.connect(self.db_path)
+        fila = db.get_server_key(conn, "dek")
+        assert fila is not None, "init deberia haber dejado la fila dek"
+
+        # Cambio un solo bit del cifrado
+        cifrado = bytearray(fila["cifrado"])
+        cifrado[0] ^= 1
+
+        # Lo guardo a mano: db.py no tiene funcion para modificar claves, el servidor nunca lo hace
+        conn.execute(
+            "UPDATE claves_servidor SET cifrado = ? WHERE nombre = 'dek'", (bytes(cifrado),)
+        )
+        conn.close()
+
+        # Con la contraseña buena tampoco arranca: AES-GCM no devuelve una DEK "casi buena"
+        with self.assertRaises(SystemExit):
+            self._cargar()
+
 
 if __name__ == "__main__":
     unittest.main()
