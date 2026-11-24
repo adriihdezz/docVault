@@ -2,10 +2,20 @@ import argparse
 import getpass
 import os
 import sys
+import time
 
 from cryptography.exceptions import InvalidTag
 
-from crypto_core import asymmetric, certificates, hashing, key_manager, symmetric
+from common import protocol, validation
+from crypto_core import (
+    asymmetric,
+    certificates,
+    channel,
+    hashing,
+    key_manager,
+    symmetric,
+)
+from crypto_core.channel import HandshakeError, SecureChannel
 from server import db
 
 # ==================== Rutas y constantes ====================
@@ -21,6 +31,11 @@ MENSAJE_TRUST = (
     "Copia server/data/server_public.pem en client/trust/: la leen todas las "
     "CLIs para verificar al servidor en el handshake"
 )
+
+# Login (§2.4): 5 fallos, 5 minutos de bloqueo y siempre el mismo error (constante)
+MAX_INTENTOS = 5
+SEGUNDOS_BLOQUEO = 5 * 60
+ERROR_LOGIN = "usuario o contraseña incorrectos"
 
 
 # ==================== init: instalar el servidor (una sola vez) ====================
@@ -63,9 +78,7 @@ def init_server(
 
     # Las tres filas de claves_servidor (§5)
     db.save_server_key(conn, "maestra", sal, b"", b"")
-    db.save_server_key(
-        conn, "dek", b"", dek_envuelta["nonce"], dek_envuelta["cifrado"]
-    )
+    db.save_server_key(conn, "dek", b"", dek_envuelta["nonce"], dek_envuelta["cifrado"])
     db.save_server_key(
         conn,
         "firma_servidor",
@@ -95,12 +108,17 @@ class Server:
     cuadra (§4.7), sin guardar ningun hash de ella.
     """
 
-    def __init__(self, conn, dek, signing_key, log_key, ca_cert):
+    def __init__(self, conn, dek, signing_key, log_key, ca_cert, argon_params=None):
         self.conn = conn
         self.dek = dek
         self.signing_key = signing_key
         self.log_key = log_key
         self.ca_cert = ca_cert
+        # Argon2id de los usuarios: los mismos en alta y login; vacio = los del diseño (§4.1)
+        self.argon_params = argon_params or {}
+        # Un canal y una sesion a la vez: no existen hasta el handshake y el login
+        self.canal: SecureChannel | None = None
+        self.sesion: dict | None = None
 
     # password=None se pide por teclado: el parametro existe para que los
     # tests se la pasen sin necesidad de getpass
@@ -164,7 +182,181 @@ class Server:
             conn.close()
             sys.exit(1)
 
-        return cls(conn, dek, signing_key, claves["log_hmac"], ca_cert)
+        return cls(conn, dek, signing_key, claves["log_hmac"], ca_cert, argon_params)
+
+    def handshake(self, hello: bytes) -> bytes:
+        # Devuelve la privada efimera y la respuesta para el cliente
+        privada_efimera, respuesta = channel.server_hello(self.signing_key, hello)
+
+        # Troceo el hello: publica del cliente (bytes 0 a 64) y su random (bytes 65 a 96)
+        yA = hello[: channel.TAMANO_Y]
+        n_c = hello[channel.TAMANO_Y : channel.HELLO_LEN]
+
+        # Paso la publica del cliente de bytes a objeto
+        clave_cliente = asymmetric.public_key_from_bytes(yA)
+
+        # Saco el random del servidor de la respuesta (bytes 65 a 96)
+        n_s = respuesta[channel.TAMANO_Y : channel.REPLY_MIN]
+
+        # Calculo el secreto compartido: privada efimera + publica del cliente
+        secreto = asymmetric.calculate_shared_secret(privada_efimera, clave_cliente)
+
+        # Derivo las claves de sesion: secreto, random del cliente y random del servidor
+        claves = channel.derive_session_keys(secreto, n_c, n_s)
+
+        # Monti el canal del servidor con esas claves y guardarlo
+        self.canal = channel.server_channel(claves)
+
+        # Vacio la sesion: canal nuevo, nadie ha hecho login
+        self.sesion = None
+
+        # Devuelvo la respuesta tal cual
+        return respuesta
+
+    def _descifrar(self, cifrado: bytes) -> dict:
+        # Sin handshake no hay canal: error claro en vez de un AttributeError
+        if self.canal is None:
+            raise HandshakeError("no hay canal: falta hacer el handshake")
+
+        # Descifro con mi canal: si esta repetido o tocado, salta el error
+        mensaje = self.canal.decrypt_message(cifrado)
+
+        # Paso los bytes a dict y lo devuelvo
+        return protocol.decode(mensaje)
+
+    def _responder(
+        self, ok: bool, datos: dict | None = None, error: str | None = None
+    ) -> bytes:
+        # Sin handshake no hay canal: error claro en vez de un AttributeError
+        if self.canal is None:
+            raise HandshakeError("no hay canal: falta hacer el handshake")
+
+        # Monto la respuesta {ok, datos, error}, ya sale en bytes
+        respuesta = protocol.make_response(ok, datos, error)
+
+        # La cifro con mi canal y la devuelvo
+        return self.canal.encrypt_message(respuesta)
+
+    def _requiere_rol(self, *roles: str) -> bool:
+        # Sin sesion nadie ha hecho login: no
+        if self.sesion is None:
+            return False
+
+        # Miro el rol de la sesion (esta en la BD):
+        if self.sesion["rol"] in roles:  # noqa: SIM103
+            return True
+
+        # Si no es ninguno de los permitidos devuelve False
+        return False
+
+    def registro(self, cifrado: bytes) -> bytes:
+        # Abro la peticion: username y password
+        peticion = self._descifrar(cifrado)
+        username = peticion.get("username")
+        password = peticion.get("password")
+
+        # El cliente no es de fiar: si falta algo o no es texto, no sigo
+        if not isinstance(username, str) or not isinstance(password, str):
+            return self._responder(False, error="peticion mal formada")
+
+        # Compruebo el nombre
+
+        if not validation.check_username(username):
+            return self._responder(
+                False,
+                error="nombre de usuario no valido: de 3 a 32 caracteres, "
+                "solo minusculas, digitos y '_'",
+            )
+
+        # Compruebo la politica aunque la CLI ya lo haga: el cliente se puede saltar
+        fallos = validation.check_password_policy(password)
+        if fallos:
+            return self._responder(
+                False, error="contraseña no valida: " + ", ".join(fallos)
+            )
+
+        # Compruebo que no existe ya
+        if db.get_user(self.conn, username) is not None:
+            return self._responder(False, error="ese nombre de usuario ya existe")
+
+        # Genero una sal solo para este usuario y calculo el hash con Argon2id
+        sal = hashing.generate_salt()
+        hash_password = hashing.derive_key_from_password(
+            password, sal, **self.argon_params
+        )
+
+        # Lo guardo siempre como paciente: medicos y farmaceuticos solo por admin.py
+        db.create_user(self.conn, username, "paciente", sal, hash_password)
+
+        return self._responder(True)
+
+    def login(self, cifrado: bytes) -> bytes:
+        # Abro la peticion: username y password
+        peticion = self._descifrar(cifrado)
+        username = peticion.get("username")
+        password = peticion.get("password")
+
+        # El cliente no es de fiar: si falta algo o no es texto, no sigo
+        if not isinstance(username, str) or not isinstance(password, str):
+            return self._responder(False, error="peticion mal formada")
+
+        # Busco al usuario: si no existe, el mismo error que con la contraseña mal
+        usuario = db.get_user(self.conn, username)
+        if usuario is None:
+            return self._responder(False, error=ERROR_LOGIN)
+
+        ahora = time.time()
+        intentos = usuario["intentos"]
+        bloqueado_hasta = usuario["bloqueado_hasta"]
+
+        # Miro el bloqueo
+        if bloqueado_hasta is not None:
+            # Aun no ha pasado: ni miro la contraseña, ni la buena vale
+            if ahora < bloqueado_hasta:
+                return self._responder(False, error=ERROR_LOGIN)
+
+            # Ya paso: quito el bloqueo y los intentos vuelven a cero
+            intentos = 0
+            bloqueado_hasta = None
+
+        # Compruebo la contraseña en tiempo constante, con los mismos parametros de Argon2id que en el alta
+        if not hashing.verify_password(
+            password, usuario["salt"], usuario["hash_password"], **self.argon_params
+        ):
+            # Fallo: sumo un intento y al quinto bloqueo 5 minutos
+            intentos += 1
+            if intentos >= MAX_INTENTOS:
+                bloqueado_hasta = ahora + SEGUNDOS_BLOQUEO
+            db.update_login_state(self.conn, usuario["id"], intentos, bloqueado_hasta)
+            return self._responder(False, error=ERROR_LOGIN)
+
+        # Acierto: intentos a cero, sin bloqueo
+        db.update_login_state(self.conn, usuario["id"], 0, None)
+
+        # La sesion la pongo yo con lo de la BD, nunca con lo que mande el cliente
+        self.sesion = {
+            "usuario": usuario["username"],
+            "id": usuario["id"],
+            "rol": usuario["rol"],
+        }
+
+        return self._responder(True, {"rol": usuario["rol"]})
+
+    def logout(self, cifrado: bytes) -> bytes:
+        # Abro la peticion aunque no traiga datos: compruebo que viene del cliente de verdad
+        self._descifrar(cifrado)
+
+        # Cifro la respuesta ahora, mientras todavia tengo canal
+        respuesta = self._responder(True)
+
+        # Borro la sesion: nadie hereda el rol
+        self.sesion = None
+
+        # Borro el canal: para volver a entrar hace falta un handshake nuevo
+        self.canal = None
+
+        # Devuelvo la respuesta, que ya va cifrada
+        return respuesta
 
 
 # ==================== CLI ====================
