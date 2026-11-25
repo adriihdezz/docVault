@@ -2,13 +2,17 @@ import os
 import tempfile
 import time
 import unittest
+from datetime import datetime, timedelta, timezone
 from unittest import mock
+
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes
 
 from client.connection import Connection
 from common import protocol
 from crypto_core import asymmetric, certificates
 from crypto_core.channel import HandshakeError, ReplayError
-from server import db, server
+from server import admin, db, server
 
 # Parametros bajos de Argon2id SOLO para los tests: la CLI usa los por defecto
 PARAMS_TEST = {"iterations": 1, "memory_cost": 1024, "lanes": 1}
@@ -39,10 +43,13 @@ class ServidorDePrueba(unittest.TestCase):
             server.init_server(db_path, export_path, contrasena_maestra, **PARAMS_TEST)
         )
 
-        # CA de prueba en trust/, porque load la pide
-        ca_key, _ = asymmetric.generate_private_public_key()
+        # CA de prueba en trust/, porque load la pide. La clave y el
+        # certificado se guardan en self: los tests de admin emiten con ella
+        # certificados de medico, como haria la CA de verdad
+        self.ca_key, _ = asymmetric.generate_private_public_key()
+        self.ca_cert = certificates.create_ca_certificate(self.ca_key)
         with open(ca_cert_path, "wb") as f:
-            f.write(certificates.to_pem(certificates.create_ca_certificate(ca_key)))
+            f.write(certificates.to_pem(self.ca_cert))
 
         # Cargo el servidor, como hara cada CLI al arrancar
         self.servidor = server.Server.load(
@@ -263,6 +270,142 @@ class TestLog(ServidorDePrueba):
         )
 
         self.assertEqual(self.servidor.verificar_log(), 0)
+
+
+class TestAdmin(ServidorDePrueba):
+    """admin.py: las altas de farmaceuticos y medicos (§2.3)."""
+
+    # Emite un certificado de medico firmado por la CA de pruebas, lo que
+    # haria la CA de verdad cuando el medico presenta su CSR
+    def cert_medico(self, colegiado: str, ca_key=None, dias: int = 730) -> bytes:
+        if ca_key is None:
+            ca_key = self.ca_key
+        key, _ = asymmetric.generate_private_public_key()
+        csr = certificates.create_csr(key, "Dra. Luisa", colegiado)
+        cert = certificates.issue_certificate(csr, self.ca_cert, ca_key, dias=dias)
+        return certificates.to_pem(cert)
+
+    # Un certificado de nuestra CA pero con el periodo de validez ya
+    # cerrado: un titulo verdadero que fenecio ayer. issue_certificate no
+    # vale para esto (la libreria exige que venza despues de nacer), asi
+    # que se monta a mano con las fechas en el pasado
+    def cert_caducado(self, colegiado: str) -> bytes:
+        key, _ = asymmetric.generate_private_public_key()
+        csr = certificates.create_csr(key, "Dra. Luisa", colegiado)
+        ahora = datetime.now(timezone.utc)
+        cert = (
+            x509.CertificateBuilder()
+            .subject_name(csr.subject)
+            .issuer_name(self.ca_cert.subject)
+            .public_key(csr.public_key())
+            .serial_number(x509.random_serial_number())
+            .not_valid_before(ahora - timedelta(days=730))
+            .not_valid_after(ahora - timedelta(days=1))
+            .sign(self.ca_key, hashes.SHA256())
+        )
+        return certificates.to_pem(cert)
+
+    # --- Farmaceutico ---
+
+    def test_alta_farmaceutico(self):
+        self.assertTrue(
+            admin.alta_farmaceutico(self.servidor, "luis", CONTRASENA)
+        )
+
+        # Queda guardado con el rol que toca y apuntado en el log
+        usuario = db.get_user(self.servidor.conn, "luis")
+        self.assertEqual(usuario["rol"], "farmaceutico")
+        self.assertIsNone(self.servidor.verificar_log())
+
+    def test_farmaceutico_duplicado(self):
+        admin.alta_farmaceutico(self.servidor, "luis", CONTRASENA)
+        self.assertFalse(
+            admin.alta_farmaceutico(self.servidor, "luis", CONTRASENA)
+        )
+
+    def test_farmaceutico_contrasena_debil(self):
+        self.assertFalse(
+            admin.alta_farmaceutico(self.servidor, "luis", "corta")
+        )
+        self.assertIsNone(db.get_user(self.servidor.conn, "luis"))
+
+    # --- Medico ---
+
+    def test_alta_medico(self):
+        cert_pem = self.cert_medico("28001")
+        self.assertTrue(
+            admin.alta_medico(
+                self.servidor, "luisa", CONTRASENA, cert_pem, self.ca_cert_path
+            )
+        )
+
+        # La cuenta existe con rol medico y su certificado esta enlazado
+        usuario = db.get_user(self.servidor.conn, "luisa")
+        self.assertEqual(usuario["rol"], "medico")
+        cert = db.get_certificate(self.servidor.conn, usuario["id"])
+        self.assertEqual(cert["colegiado"], "28001")
+        self.assertIsNone(self.servidor.verificar_log())
+
+    # PRUEBA NEGATIVA 1: un certificado firmado por una CA distinta. Es el
+    # "titulo falso de otra notaria": bonito, pero nuestra notaria no lo firmo
+    def test_cert_otra_ca(self):
+        otra_key, _ = asymmetric.generate_private_public_key()
+        cert_pem = self.cert_medico("28001", ca_key=otra_key)
+
+        self.assertFalse(
+            admin.alta_medico(
+                self.servidor, "luisa", CONTRASENA, cert_pem, self.ca_cert_path
+            )
+        )
+        # Y no ha quedado ni cuenta ni certificado a medias
+        self.assertIsNone(db.get_user(self.servidor.conn, "luisa"))
+
+    # PRUEBA NEGATIVA 2: certificado de verdad de nuestra CA, pero caducado
+    def test_cert_caducado(self):
+        cert_pem = self.cert_caducado("28001")
+
+        self.assertFalse(
+            admin.alta_medico(
+                self.servidor, "luisa", CONTRASENA, cert_pem, self.ca_cert_path
+            )
+        )
+        self.assertIsNone(db.get_user(self.servidor.conn, "luisa"))
+
+    # PRUEBA NEGATIVA 3: dos cuentas con el mismo colegiado
+    def test_colegiado_repetido(self):
+        cert_pem = self.cert_medico("28001")
+        self.assertTrue(
+            admin.alta_medico(
+                self.servidor, "luisa", CONTRASENA, cert_pem, self.ca_cert_path
+            )
+        )
+
+        # Otro medico (otra clave, otro certificado) con EL MISMO colegiado
+        cert_otro = self.cert_medico("28001")
+        self.assertFalse(
+            admin.alta_medico(
+                self.servidor, "marta", CONTRASENA, cert_otro, self.ca_cert_path
+            )
+        )
+        # Mara no existe
+        self.assertIsNone(db.get_user(self.servidor.conn, "marta"))
+
+    # PRUEBA NEGATIVA 4: el mismo certificado intentando crear otra cuenta.
+    # Un titulo no puede presentar dos medicos distintos
+    def test_cert_repetido(self):
+        cert_pem = self.cert_medico("28001")
+        self.assertTrue(
+            admin.alta_medico(
+                self.servidor, "luisa", CONTRASENA, cert_pem, self.ca_cert_path
+            )
+        )
+
+        self.assertFalse(
+            admin.alta_medico(
+                self.servidor, "marta", CONTRASENA, cert_pem, self.ca_cert_path
+            )
+        )
+        self.assertIsNone(db.get_user(self.servidor.conn, "marta"))
 
 
 if __name__ == "__main__":
