@@ -3,6 +3,7 @@ import getpass
 import os
 import sys
 import time
+from datetime import datetime, timezone
 
 from cryptography.exceptions import InvalidTag
 
@@ -357,6 +358,58 @@ class Server:
 
         # Devuelvo la respuesta, que ya va cifrada
         return respuesta
+
+    # ==================== Log encadenado (§4.4) ====================
+
+    def _log(self, usuario: str, evento: str) -> None:
+        """Apunta un evento en el log con su HMAC encadenado.
+
+        Todo va dentro de un BEGIN IMMEDIATE: como puede haber varias CLIs
+        abiertas, cada una con su Server sobre la misma base de datos, leer
+        el ultimo HMAC y escribir la entrada tiene que ser atomico. Sin la
+        transaccion, dos procesos leian el mismo "ultimo" y encadenaban cada
+        uno por su cuenta: la cadena se romperia sola, sin ningun ataque.
+        """
+        fecha = datetime.now(timezone.utc).isoformat()
+
+        self.conn.execute("BEGIN IMMEDIATE")
+        try:
+            # El ultimo HMAC de la cadena, o el genesis si el log esta vacio
+            fila = self.conn.execute(
+                "SELECT hmac FROM log ORDER BY id DESC LIMIT 1"
+            ).fetchone()
+            anterior = fila["hmac"] if fila is not None else hashing.GENESIS_HMAC
+
+            # La entrada que se encadena: fecha || usuario || evento en UTF-8.
+            # verify_chain la rearma igual desde lo que guarda la base de datos
+            entrada = (
+                fecha.encode("utf-8")
+                + usuario.encode("utf-8")
+                + evento.encode("utf-8")
+            )
+            nuevo_hmac = hashing.chain_hmac(self.log_key, entrada, anterior)
+
+            db.add_log_entry(self.conn, fecha, usuario, evento, nuevo_hmac)
+            self.conn.execute("COMMIT")
+        except Exception:
+            # Si algo falla, la entrada no se escribe a medias: la cadena queda
+            # tal como estaba
+            self.conn.execute("ROLLBACK")
+            raise
+
+    def verificar_log(self) -> int | None:
+        """Comprueba la cadena del log entera: el indice de la primera
+        entrada rota, o None si todo cuadra (para admin y los tests)."""
+        entradas = db.get_log(self.conn)
+        pares = []
+        for fila in entradas:
+            entrada = (
+                fila["fecha"].encode("utf-8")
+                + fila["usuario"].encode("utf-8")
+                + fila["evento"].encode("utf-8")
+            )
+            pares.append((entrada, fila["hmac"]))
+        return hashing.verify_chain(self.log_key, pares)
 
 
 # ==================== CLI ====================

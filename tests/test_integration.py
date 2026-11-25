@@ -29,6 +29,11 @@ class ServidorDePrueba(unittest.TestCase):
         export_path = os.path.join(carpeta.name, "server_public.pem")
         contrasena_maestra = "contrasena maestra del servidor"
 
+        # Los tests de _log cargan un segundo Server sobre la misma BD
+        self.db_path = db_path
+        self.ca_cert_path = ca_cert_path = os.path.join(carpeta.name, "ca_cert.pem")
+        self.contrasena_maestra = contrasena_maestra
+
         # Instalo el servidor, como python -m server.server init
         self.assertTrue(
             server.init_server(db_path, export_path, contrasena_maestra, **PARAMS_TEST)
@@ -36,7 +41,6 @@ class ServidorDePrueba(unittest.TestCase):
 
         # CA de prueba en trust/, porque load la pide
         ca_key, _ = asymmetric.generate_private_public_key()
-        ca_cert_path = os.path.join(carpeta.name, "ca_cert.pem")
         with open(ca_cert_path, "wb") as f:
             f.write(certificates.to_pem(certificates.create_ca_certificate(ca_key)))
 
@@ -207,6 +211,58 @@ class TestLogin(ServidorDePrueba):
         self.assertFalse(respuesta["ok"])
         self.assertIn("contraseña no valida", respuesta["error"])
         self.assertIsNone(db.get_user(self.servidor.conn, "luis"))
+
+
+class TestLog(ServidorDePrueba):
+    """Server._log: el log encadenado dentro de una transaccion (§4.4)."""
+
+    # Varias entradas seguidas dejan la cadena cuadrando
+    def test_log_encadena(self):
+        self.servidor._log(USUARIO, "alta_farmaceutico")
+        self.servidor._log(USUARIO, "alta_medico")
+        self.servidor._log("luis", "login")
+
+        self.assertIsNone(self.servidor.verificar_log())
+        self.assertEqual(len(db.get_log(self.servidor.conn)), 3)
+
+    # El caso de las varias CLIs abiertas: dos Server, cada uno con su
+    # proceso, escribiendo entradas alternadas sobre la MISMA base de datos.
+    # La transaccion hace que encadenen una detras de otra; sin BEGIN
+    # IMMEDIATE las dos leian el mismo "ultimo hmac" y la cadena se romperia
+    # sola, sin ningun ataque
+    def test_dos_servers_alternando(self):
+        otro = server.Server.load(
+            self.db_path,
+            password=self.contrasena_maestra,
+            ca_cert_path=self.ca_cert_path,
+            **PARAMS_TEST,
+        )
+        self.addCleanup(otro.conn.close)
+
+        for i in range(3):
+            self.servidor._log("server-1", "evento-" + str(i))
+            otro._log("server-2", "evento-" + str(i))
+
+        # La cadena cuadra vista desde los dos procesos
+        self.assertIsNone(self.servidor.verificar_log())
+        self.assertIsNone(otro.verificar_log())
+
+        # Y las entradas han quedado alternadas: ninguna ha pisado a otra
+        filas = db.get_log(self.servidor.conn)
+        self.assertEqual([fila["usuario"] for fila in filas], ["server-1", "server-2"] * 3)
+
+    # Si alguien cambia una entrada del log directamente en la base de datos,
+    # la cadena lo delata: verificar_log dice por donde se rompio
+    def test_log_manipulado(self):
+        self.servidor._log(USUARIO, "alta_medico")
+        self.servidor._log(USUARIO, "login")
+
+        # Cambio el evento de la primera entrada a pelo en la BD
+        self.servidor.conn.execute(
+            "UPDATE log SET evento = 'borrado_receta' WHERE id = 1"
+        )
+
+        self.assertEqual(self.servidor.verificar_log(), 0)
 
 
 if __name__ == "__main__":
