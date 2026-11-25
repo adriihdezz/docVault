@@ -1,5 +1,7 @@
 import argparse
+import base64
 import getpass
+import json
 import os
 import sys
 import time
@@ -410,6 +412,124 @@ class Server:
             )
             pares.append((entrada, fila["hmac"]))
         return hashing.verify_chain(self.log_key, pares)
+
+    # ==================== Recetas cifradas (§4.2, §5) ====================
+
+    # Cifro {receta, firma} con la DEK y lo guardo; la receta ya viene verificada
+    def _guardar_cifrada(
+        self, receta: dict, firma: bytes, paciente_id: int, medico_id: int
+    ) -> None:
+        # Pongo la firma al lado de la receta, no dentro, y en base64 porque JSON no admite bytes
+        paquete = {
+            "receta": receta,
+            "firma": base64.b64encode(firma).decode("ascii"),
+        }
+        datos = json.dumps(paquete).encode("utf-8")
+
+        # Ato el cifrado a su receta y su paciente: si lo mueven, el tag falla
+        aad = (receta["id"] + receta["paciente"]).encode("utf-8")
+
+        # Cifro con la DEK, el nonce lo saca encrypt
+        enc = symmetric.encrypt(self.dek, datos, aad)
+
+        # Guardo la fila: add_receta junta ciphertext || tag
+        db.add_receta(
+            self.conn,
+            receta["id"],
+            paciente_id,
+            medico_id,
+            enc,
+            receta["fecha_emision"],
+        )
+
+    # Descifro las recetas de un paciente; las que no cuadran salen como corruptas
+    def _cargar_recetas(self, paciente_id: int, username: str) -> list[dict]:
+        recetas = []
+        filas = db.get_recetas_by_paciente(self.conn, paciente_id)
+
+        for fila in filas:
+            # Monto la AAD con lo que sé yo, nunca con lo que viene en el cifrado
+            aad = (fila["id"] + username).encode("utf-8")
+
+            # Si la han tocado o movido, el tag falla: la marco y sigo con las demás
+            try:
+                datos = symmetric.decrypt(
+                    self.dek, fila["nonce"], fila["ciphertext"], fila["tag"], aad
+                )
+            except InvalidTag:
+                recetas.append({"id": fila["id"], "corrupta": True})
+                continue
+
+            # Separo receta y firma, y la firma vuelve a bytes
+            paquete = json.loads(datos)
+            firma = base64.b64decode(paquete["firma"])
+
+            recetas.append(
+                {
+                    "id": fila["id"],
+                    "medico_id": fila["medico_id"],
+                    "receta": paquete["receta"],
+                    "firma": firma,
+                }
+            )
+
+        return recetas
+
+    # Devuelvo el historial de un paciente según quién lo pida (§1.3, §2.6)
+    def historial(self, cifrado: bytes) -> bytes:
+        peticion = self._descifrar(cifrado)
+
+        # Decido el paciente con el rol de la sesión, nunca con lo que mande el cliente
+        if self._requiere_rol("paciente"):
+            # El paciente solo ve el suyo: ignoro lo que haya mandado
+            username = self.sesion["usuario"]
+        elif self._requiere_rol("medico", "farmaceutico"):
+            username = peticion.get("paciente")
+            if not isinstance(username, str):
+                return self._responder(False, error="peticion mal formada")
+        else:
+            return self._responder(False, error="no tienes permiso")
+
+        # Compruebo que existe
+        paciente = db.get_user(self.conn, username)
+        if paciente is None:
+            return self._responder(False, error="ese paciente no existe")
+
+        # Y que es paciente, no otro médico o farmacéutico (mismo error)
+        if paciente["rol"] != "paciente":
+            return self._responder(False, error="ese paciente no existe")
+
+        recetas = self._cargar_recetas(paciente["id"], username)
+        respuesta = []
+
+        for receta in recetas:
+            # La corrupta sale tal cual, sin nada de su contenido
+            if receta.get("corrupta"):
+                respuesta.append(receta)
+                continue
+
+            item = {
+                "id": receta["id"],
+                "receta": receta["receta"],
+            }
+
+            # Al farmacéutico le paso firma y certificado para que verifique él (§2.7)
+            if self.sesion["rol"] == "farmaceutico":
+                firma = base64.b64encode(receta["firma"]).decode("ascii")
+                item["firma"] = firma
+
+                cert = db.get_certificate(self.conn, receta["medico_id"])
+                if cert is not None:
+                    item["cert_pem"] = cert["cert_pem"]
+                else:
+                    item["cert_pem"] = None
+
+            respuesta.append(item)
+
+        # Apunto quién consulta y de qué paciente
+        self._log(self.sesion["usuario"], "historial de " + username)
+
+        return self._responder(True, {"recetas": respuesta})
 
 
 # ==================== CLI ====================

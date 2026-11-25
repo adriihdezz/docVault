@@ -9,7 +9,7 @@ from cryptography import x509
 from cryptography.hazmat.primitives import hashes
 
 from client.connection import Connection
-from common import protocol
+from common import protocol, receta
 from crypto_core import asymmetric, certificates
 from crypto_core.channel import HandshakeError, ReplayError
 from server import admin, db, server
@@ -406,6 +406,114 @@ class TestAdmin(ServidorDePrueba):
             )
         )
         self.assertIsNone(db.get_user(self.servidor.conn, "marta"))
+
+
+# historial y las recetas cifradas (§2.6, §4.2)
+class TestHistorial(ServidorDePrueba):
+    def setUp(self):
+        super().setUp()
+
+        # Registro a ana y a luis, los dos pacientes
+        for username in (USUARIO, "luis"):
+            respuesta = self.conexion.enviar(
+                self.servidor.registro, username=username, password=CONTRASENA
+            )
+            self.assertTrue(respuesta["ok"])
+
+        # Guardo una receta de ana directamente: aquí no se verifica la firma
+        self.receta = receta.new_receta(
+            USUARIO,
+            "luisa",
+            123456789,
+            "ibuprofeno",
+            "600 mg",
+            "cada 8 horas",
+            "2030-01-01T00:00:00+00:00",
+        )
+        self.firma = b"firma de prueba"
+        ana = db.get_user(self.servidor.conn, USUARIO)
+        self.servidor._guardar_cifrada(self.receta, self.firma, ana["id"], 2)
+
+    def _login(self, username):
+        respuesta = self.conexion.enviar(
+            self.servidor.login, username=username, password=CONTRASENA
+        )
+        self.assertTrue(respuesta["ok"])
+
+    def _historial(self, **datos):
+        respuesta = self.conexion.enviar(self.servidor.historial, **datos)
+        self.assertTrue(respuesta["ok"])
+        return respuesta["datos"]["recetas"]
+
+    # --- Positivos ---
+
+    # Ana pide su historial y la receta sale igual que entró
+    def test_receta_guardada_y_recuperada(self):
+        self._login(USUARIO)
+        recetas = self._historial()
+
+        self.assertEqual(len(recetas), 1)
+        self.assertEqual(recetas[0]["receta"], self.receta)
+
+        # Al paciente no le mando la firma
+        self.assertNotIn("firma", recetas[0])
+
+        # En la BD no queda nada en claro
+        fila = self.servidor.conn.execute("SELECT cifrado FROM recetas").fetchone()
+        self.assertNotIn(b"ibuprofeno", fila["cifrado"])
+
+        # Y la consulta queda en el log, con la cadena cuadrando
+        ultima = db.get_log(self.servidor.conn)[-1]
+        self.assertEqual(ultima["usuario"], USUARIO)
+        self.assertEqual(ultima["evento"], "historial de " + USUARIO)
+        self.assertIsNone(self.servidor.verificar_log())
+
+    # --- Negativos ---
+
+    # PRUEBA NEGATIVA 3: cambio el último byte del cifrado (el tag) en la BD
+    def test_tag_cambiado(self):
+        fila = self.servidor.conn.execute("SELECT id, cifrado FROM recetas").fetchone()
+        cifrado = bytearray(fila["cifrado"])
+        cifrado[-1] ^= 0x01
+        self.servidor.conn.execute(
+            "UPDATE recetas SET cifrado = ? WHERE id = ?", (bytes(cifrado), fila["id"])
+        )
+
+        self._login(USUARIO)
+        recetas = self._historial()
+
+        # Sale marcada como corrupta y sin nada de su contenido
+        self.assertEqual(recetas, [{"id": self.receta["id"], "corrupta": True}])
+
+    # Muevo el cifrado de ana a luis sin tocar un byte: la AAD no cuadra
+    def test_cifrado_movido_a_otro_paciente(self):
+        luis = db.get_user(self.servidor.conn, "luis")
+        self.servidor.conn.execute("UPDATE recetas SET paciente_id = ?", (luis["id"],))
+
+        self._login("luis")
+        recetas = self._historial()
+
+        # Luis no ve la receta de ana: le sale corrupta
+        self.assertEqual(recetas, [{"id": self.receta["id"], "corrupta": True}])
+
+    # PRUEBA NEGATIVA 4: luis pide el historial de ana y recibe el suyo
+    def test_paciente_pide_historial_de_otro(self):
+        self._login("luis")
+        recetas = self._historial(paciente=USUARIO)
+
+        # El suyo está vacío: lo que mandó se ignora
+        self.assertEqual(recetas, [])
+
+        # Y en el log consta que consultó el suyo, no el de ana
+        ultima = db.get_log(self.servidor.conn)[-1]
+        self.assertEqual(ultima["evento"], "historial de luis")
+
+    # Sin login no hay historial de nadie
+    def test_sin_sesion(self):
+        respuesta = self.conexion.enviar(self.servidor.historial, paciente=USUARIO)
+
+        self.assertFalse(respuesta["ok"])
+        self.assertEqual(respuesta["error"], "no tienes permiso")
 
 
 if __name__ == "__main__":
