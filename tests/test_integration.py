@@ -743,6 +743,53 @@ class TestRecetas(ServidorDePrueba):
         self.assertFalse(respuesta["ok"])
         self.assertEqual(respuesta["error"], "solo un farmaceutico manda veredictos")
 
+    # --- Juntos: el flujo completo de principio a fin (§2) ---
+
+    # Altas de verdad por admin.py, sesion de medico, receta firmada,
+    # historial del paciente, verificacion local del farmaceutico y su
+    # veredicto; al final el log cuenta la historia entera y cuadra
+    def test_flujo_completo(self):
+        # El farmaceutico, dado de alta por admin.py como en la realidad
+        self.assertTrue(admin.alta_farmaceutico(self.servidor, "farma", CONTRASENA))
+
+        # La Dra. Luisa firma una receta para ana
+        rec = self.receta_nueva()
+        self.assertTrue(self.guardar(rec)["ok"])
+
+        # Ana entra y ve su receta
+        ana = Connection(self.servidor, self.publica_servidor)
+        ana.enviar(self.servidor.login, username=USUARIO, password=CONTRASENA)
+        recetas = ana.enviar(self.servidor.historial)["datos"]["recetas"]
+        self.assertEqual(len(recetas), 1)
+        self.assertEqual(recetas[0]["receta"], rec)
+        ana.enviar(self.servidor.logout)
+
+        # El farmaceutico pide el historial, verifica EN SU EQUIPO (§2.7) y
+        # manda el veredicto
+        farmacia = Connection(self.servidor, self.publica_servidor)
+        farmacia.enviar(self.servidor.login, username="farma", password=CONTRASENA)
+        respuesta = farmacia.enviar(self.servidor.historial, paciente=USUARIO)
+        self.assertTrue(respuesta["ok"])
+        item = respuesta["datos"]["recetas"][0]
+
+        firma = base64.b64decode(item["firma"])
+        ok, motivo = pharmacist.verificar_receta(
+            item["receta"], firma, item["cert_pem"], self.ca_cert, USUARIO
+        )
+        self.assertEqual((ok, motivo), (True, ""))
+
+        self.assertTrue(
+            farmacia.enviar(self.servidor.veredicto, id=rec["id"], resultado="OK")["ok"]
+        )
+
+        # El log cuenta la historia entera, con la cadena cuadrando
+        eventos = [fila["evento"] for fila in db.get_log(self.servidor.conn)]
+        self.assertIn("alta_medico", eventos)
+        self.assertIn("receta " + rec["id"], eventos)
+        self.assertIn("historial de " + USUARIO, eventos)
+        self.assertIn("veredicto OK receta " + rec["id"], eventos)
+        self.assertIsNone(self.servidor.verificar_log())
+
 
 class TestFarmacia(ServidorDePrueba):
     """pharmacist.verificar_receta: la verificacion local (§2.7).
