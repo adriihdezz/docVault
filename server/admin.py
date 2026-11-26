@@ -1,11 +1,15 @@
 import argparse
 import getpass
+import logging
 import sys
 
 from common import validation
 from crypto_core import certificates, hashing
 from server import db
 from server.server import RUTA_CERT_CA, RUTA_DB, Server
+
+# Log de depuracion: algoritmos y tamanos, nunca claves ni contrasenas
+logger = logging.getLogger("docvault.server")
 
 # ==================== Alta de farmaceutico (§2.3) ====================
 
@@ -32,6 +36,7 @@ def alta_farmaceutico(server: Server, username: str, password: str) -> bool:
     )
     db.create_user(server.conn, username, "farmaceutico", sal, hash_password)
 
+    logger.debug("alta de farmaceutico: contrasena hasheada con Argon2id")
     server._log(username, "alta_farmaceutico")
     return True
 
@@ -105,6 +110,10 @@ def alta_medico(
     cert_pem_normalizado = certificates.to_pem(cert).decode("utf-8")
     db.add_certificate(server.conn, medico_id, colegiado, serie, cert_pem_normalizado)
 
+    logger.debug(
+        "alta de medico: certificado X.509 verificado contra la CA (ECDSA P-256); "
+        "contrasena hasheada con Argon2id"
+    )
     server._log(username, "alta_medico")
     print("Medico dado de alta: " + nombre + " (colegiado " + colegiado + ")")
     return True

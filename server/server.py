@@ -2,6 +2,7 @@ import argparse
 import base64
 import getpass
 import json
+import logging
 import os
 import sys
 import time
@@ -21,6 +22,10 @@ from crypto_core import (
 )
 from crypto_core.channel import HandshakeError, SecureChannel
 from server import db
+
+# Log de depuracion: algoritmo y longitud de clave, nunca claves, contrasenas
+# ni datos de recetas. Apagado salvo DOCVAULT_DEBUG=1 (server/__init__.py)
+logger = logging.getLogger("docvault.server")
 
 # ==================== Rutas y constantes ====================
 
@@ -99,6 +104,11 @@ def init_server(
     os.makedirs(os.path.dirname(export_path), exist_ok=True)
     with open(export_path, "wb") as f:
         f.write(asymmetric.public_key_to_pem(signing_public))
+
+    logger.debug(
+        "init: contrasena maestra derivada con Argon2id; claves con HKDF-SHA256; "
+        "DEK de 256 bits envuelta con AES-256-GCM; par de firma ECDSA P-256"
+    )
 
     conn.close()
     return True
@@ -190,6 +200,11 @@ class Server:
             conn.close()
             sys.exit(1)
 
+        logger.debug(
+            "servidor arrancado: DEK de 256 bits desenvuelta; clave de firma "
+            "ECDSA P-256 descifrada; log encadenado con HMAC-SHA256"
+        )
+
         return cls(conn, dek, signing_key, claves["log_hmac"], ca_cert, argon_params)
 
     def handshake(self, hello: bytes) -> bytes:
@@ -214,6 +229,11 @@ class Server:
 
         # Monti el canal del servidor con esas claves y guardarlo
         self.canal = channel.server_channel(claves)
+
+        logger.debug(
+            "handshake: ECDHE P-256; firma del servidor ECDSA P-256; claves "
+            "de sesion con HKDF-SHA256; canal AES-256-GCM con contador"
+        )
 
         # Vacio la sesion: canal nuevo, nadie ha hecho login
         self.sesion = None
@@ -398,6 +418,9 @@ class Server:
 
             db.add_log_entry(self.conn, fecha, usuario, evento, nuevo_hmac)
             self.conn.execute("COMMIT")
+            logger.debug(
+                "log encadenado: HMAC-SHA256 sobre fecha||usuario||evento"
+            )
         except Exception:
             # Si algo falla, la entrada no se escribe a medias: la cadena queda
             # tal como estaba
@@ -447,6 +470,8 @@ class Server:
             receta["fecha_emision"],
         )
 
+        logger.debug("receta guardada: AES-256-GCM con clave de 256 bits y AAD id||paciente")
+
     # Descifro las recetas de un paciente; las que no cuadran salen como corruptas
     def _cargar_recetas(self, paciente_id: int, username: str) -> list[dict]:
         recetas = []
@@ -462,12 +487,17 @@ class Server:
                     self.dek, fila["nonce"], fila["ciphertext"], fila["tag"], aad
                 )
             except InvalidTag:
+                logger.warning(
+                    "tag AES-GCM invalido al leer el historial: registro marcado como corrupto"
+                )
                 recetas.append({"id": fila["id"], "corrupta": True})
                 continue
 
             # Separo receta y firma, y la firma vuelve a bytes
             paquete = json.loads(datos)
             firma = base64.b64decode(paquete["firma"])
+
+            logger.debug("receta descifrada al leer: AES-256-GCM con clave de 256 bits")
 
             recetas.append(
                 {
@@ -568,6 +598,11 @@ class Server:
         motivo = self._verificar_receta(receta, firma, cert_pem)
         if motivo is not None:
             return self._responder(False, error=motivo)
+
+        logger.debug(
+            "receta aceptada: certificado X.509 de la CA verificado; firma "
+            "verificada con ECDSA P-256 (SHA-256)"
+        )
 
         # Todo cuadra: cifrada al nombre del paciente y apuntada en el log
         paciente = db.get_user(self.conn, receta["paciente"])
