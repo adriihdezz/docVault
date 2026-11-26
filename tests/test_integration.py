@@ -1,3 +1,4 @@
+import base64
 import os
 import tempfile
 import time
@@ -67,6 +68,37 @@ class ServidorDePrueba(unittest.TestCase):
 
         # Me conecto: aqui ya se hace el handshake
         self.conexion = Connection(self.servidor, self.publica_servidor)
+
+    # Emite un certificado de medico firmado por la CA de pruebas, lo que
+    # haria la CA de verdad cuando el medico presenta su CSR. Devuelve
+    # tambien la clave privada del medico: TestRecetas firma con ella
+    def cert_medico(self, colegiado: str, ca_key=None, dias: int = 730):
+        if ca_key is None:
+            ca_key = self.ca_key
+        key, _ = asymmetric.generate_private_public_key()
+        csr = certificates.create_csr(key, "Dra. Luisa", colegiado)
+        cert = certificates.issue_certificate(csr, self.ca_cert, ca_key, dias=dias)
+        return key, certificates.to_pem(cert)
+
+    # Un certificado de nuestra CA pero con el periodo de validez ya
+    # cerrado: un titulo verdadero que fenecio ayer. issue_certificate no
+    # vale para esto (la libreria exige que venza despues de nacer), asi
+    # que se monta a mano con las fechas en el pasado
+    def cert_caducado(self, colegiado: str) -> bytes:
+        key, _ = asymmetric.generate_private_public_key()
+        csr = certificates.create_csr(key, "Dra. Luisa", colegiado)
+        ahora = datetime.now(timezone.utc)
+        cert = (
+            x509.CertificateBuilder()
+            .subject_name(csr.subject)
+            .issuer_name(self.ca_cert.subject)
+            .public_key(csr.public_key())
+            .serial_number(x509.random_serial_number())
+            .not_valid_before(ahora - timedelta(days=730))
+            .not_valid_after(ahora - timedelta(days=1))
+            .sign(self.ca_key, hashes.SHA256())
+        )
+        return certificates.to_pem(cert)
 
 
 class TestCanal(ServidorDePrueba):
@@ -275,36 +307,6 @@ class TestLog(ServidorDePrueba):
 class TestAdmin(ServidorDePrueba):
     """admin.py: las altas de farmaceuticos y medicos (§2.3)."""
 
-    # Emite un certificado de medico firmado por la CA de pruebas, lo que
-    # haria la CA de verdad cuando el medico presenta su CSR
-    def cert_medico(self, colegiado: str, ca_key=None, dias: int = 730) -> bytes:
-        if ca_key is None:
-            ca_key = self.ca_key
-        key, _ = asymmetric.generate_private_public_key()
-        csr = certificates.create_csr(key, "Dra. Luisa", colegiado)
-        cert = certificates.issue_certificate(csr, self.ca_cert, ca_key, dias=dias)
-        return certificates.to_pem(cert)
-
-    # Un certificado de nuestra CA pero con el periodo de validez ya
-    # cerrado: un titulo verdadero que fenecio ayer. issue_certificate no
-    # vale para esto (la libreria exige que venza despues de nacer), asi
-    # que se monta a mano con las fechas en el pasado
-    def cert_caducado(self, colegiado: str) -> bytes:
-        key, _ = asymmetric.generate_private_public_key()
-        csr = certificates.create_csr(key, "Dra. Luisa", colegiado)
-        ahora = datetime.now(timezone.utc)
-        cert = (
-            x509.CertificateBuilder()
-            .subject_name(csr.subject)
-            .issuer_name(self.ca_cert.subject)
-            .public_key(csr.public_key())
-            .serial_number(x509.random_serial_number())
-            .not_valid_before(ahora - timedelta(days=730))
-            .not_valid_after(ahora - timedelta(days=1))
-            .sign(self.ca_key, hashes.SHA256())
-        )
-        return certificates.to_pem(cert)
-
     # --- Farmaceutico ---
 
     def test_alta_farmaceutico(self):
@@ -332,7 +334,7 @@ class TestAdmin(ServidorDePrueba):
     # --- Medico ---
 
     def test_alta_medico(self):
-        cert_pem = self.cert_medico("28001")
+        _, cert_pem = self.cert_medico("28001")
         self.assertTrue(
             admin.alta_medico(
                 self.servidor, "luisa", CONTRASENA, cert_pem, self.ca_cert_path
@@ -350,7 +352,7 @@ class TestAdmin(ServidorDePrueba):
     # "titulo falso de otra notaria": bonito, pero nuestra notaria no lo firmo
     def test_cert_otra_ca(self):
         otra_key, _ = asymmetric.generate_private_public_key()
-        cert_pem = self.cert_medico("28001", ca_key=otra_key)
+        _, cert_pem = self.cert_medico("28001", ca_key=otra_key)
 
         self.assertFalse(
             admin.alta_medico(
@@ -373,7 +375,7 @@ class TestAdmin(ServidorDePrueba):
 
     # PRUEBA NEGATIVA 3: dos cuentas con el mismo colegiado
     def test_colegiado_repetido(self):
-        cert_pem = self.cert_medico("28001")
+        _, cert_pem = self.cert_medico("28001")
         self.assertTrue(
             admin.alta_medico(
                 self.servidor, "luisa", CONTRASENA, cert_pem, self.ca_cert_path
@@ -381,7 +383,7 @@ class TestAdmin(ServidorDePrueba):
         )
 
         # Otro medico (otra clave, otro certificado) con EL MISMO colegiado
-        cert_otro = self.cert_medico("28001")
+        _, cert_otro = self.cert_medico("28001")
         self.assertFalse(
             admin.alta_medico(
                 self.servidor, "marta", CONTRASENA, cert_otro, self.ca_cert_path
@@ -393,7 +395,7 @@ class TestAdmin(ServidorDePrueba):
     # PRUEBA NEGATIVA 4: el mismo certificado intentando crear otra cuenta.
     # Un titulo no puede presentar dos medicos distintos
     def test_cert_repetido(self):
-        cert_pem = self.cert_medico("28001")
+        _, cert_pem = self.cert_medico("28001")
         self.assertTrue(
             admin.alta_medico(
                 self.servidor, "luisa", CONTRASENA, cert_pem, self.ca_cert_path
@@ -514,6 +516,231 @@ class TestHistorial(ServidorDePrueba):
 
         self.assertFalse(respuesta["ok"])
         self.assertEqual(respuesta["error"], "no tienes permiso")
+
+
+class TestRecetas(ServidorDePrueba):
+    """guardar_receta: las seis comprobaciones de §2.5, y veredicto (§2.7).
+
+    OJO con las conexiones: el servidor tiene UN canal a la vez, asi que cada
+    Connection nueva invalida a la anterior. En cada test se conecta primero
+    el medico (guarda) y luego, si hace falta, el que consulta.
+    """
+
+    def setUp(self):
+        super().setUp()
+
+        # El paciente de la receta, por la via del registro normal
+        self.conexion.enviar(
+            self.servidor.registro, username=USUARIO, password=CONTRASENA
+        )
+
+        # La Dra. Luisa de alta como en admin.py, con su certificado
+        self.clave_medico, cert_pem = self.cert_medico("28001")
+        self.cert_pem = cert_pem.decode("utf-8")
+        self.assertTrue(
+            admin.alta_medico(
+                self.servidor, "luisa", CONTRASENA, cert_pem, self.ca_cert_path
+            )
+        )
+
+        # El medico se conecta y hace login: a partir de aqui self.conexion
+        # (la de setUp) ya no vale, el canal del servidor es este
+        self.medico = Connection(self.servidor, self.publica_servidor)
+        respuesta = self.medico.enviar(
+            self.servidor.login, username="luisa", password=CONTRASENA
+        )
+        self.assertTrue(respuesta["ok"])
+
+        # La serie del certificado tal y como la guardo la BD (str)
+        cert_db = db.get_certificate(
+            self.servidor.conn, db.get_user(self.servidor.conn, "luisa")["id"]
+        )
+        self.serie = cert_db["serie"]
+
+    # --- Helpers ---
+
+    # Una receta buena, con los cambios que el test quiera
+    def receta_nueva(self, **cambios):
+        rec = receta.new_receta(
+            USUARIO,
+            "luisa",
+            self.serie,
+            "ibuprofeno",
+            "600 mg",
+            "cada 8 horas",
+            (datetime.now(timezone.utc) + timedelta(days=30)).isoformat(),
+        )
+        rec.update(cambios)
+        return rec
+
+    # Firma con la clave del medico y sale en base64, como viaja en el JSON
+    def firmar(self, rec):
+        firma = asymmetric.sign(self.clave_medico, receta.canonical_json(rec))
+        return base64.b64encode(firma).decode("ascii")
+
+    def guardar(self, rec, firma=None, cert=None):
+        return self.medico.enviar(
+            self.servidor.guardar_receta,
+            receta=rec,
+            firma=firma if firma is not None else self.firmar(rec),
+            cert=cert if cert is not None else self.cert_pem,
+        )
+
+    # --- Juntos: una receta entra, se guarda cifrada y se recupera ---
+
+    def test_receta_aceptada_y_en_historial(self):
+        rec = self.receta_nueva()
+        self.assertTrue(self.guardar(rec)["ok"])
+
+        # El alta quedo apuntada en el log, con la cadena cuadrando
+        ultima = db.get_log(self.servidor.conn)[-1]
+        self.assertEqual(ultima["evento"], "receta " + rec["id"])
+        self.assertIsNone(self.servidor.verificar_log())
+
+        # Ana la ve en su historial (conexion y login nuevos: el suyo)
+        ana = Connection(self.servidor, self.publica_servidor)
+        ana.enviar(self.servidor.login, username=USUARIO, password=CONTRASENA)
+        respuesta = ana.enviar(self.servidor.historial)
+        recetas = respuesta["datos"]["recetas"]
+
+        self.assertEqual(len(recetas), 1)
+        self.assertEqual(recetas[0]["receta"], rec)
+
+        # Y en la base de datos no queda nada en claro
+        fila = self.servidor.conn.execute("SELECT cifrado FROM recetas").fetchone()
+        self.assertNotIn(b"ibuprofeno", fila["cifrado"])
+
+    # --- Las seis comprobaciones, una por una ---
+
+    # PRUEBA NEGATIVA 2: la dosis cambia DESPUES de firmar. La firma era
+    # buena, pero ya no cuadra con lo que viaja
+    def test_dosis_cambiada_tras_firmar(self):
+        rec = self.receta_nueva()
+        firma = self.firmar(rec)
+
+        # El atacante (el propio servidor o la BD, §7.2) retoca la dosis
+        rec["dosis"] = "800 mg"
+
+        respuesta = self.guardar(rec, firma=firma)
+        self.assertFalse(respuesta["ok"])
+        self.assertEqual(respuesta["error"], "firma no valida")
+
+    # Certificado valido de la CA... pero de otro medico: no es el de la cuenta
+    def test_cert_de_otro_medico(self):
+        rec = self.receta_nueva()
+        _, cert_otro = self.cert_medico("28002")
+
+        respuesta = self.guardar(rec, cert=cert_otro.decode("utf-8"))
+        self.assertFalse(respuesta["ok"])
+        self.assertEqual(respuesta["error"], "el certificado no es el de tu cuenta")
+
+    # La receta dice que la firmo otro medico distinto del de la sesion
+    def test_medico_distinto_de_la_sesion(self):
+        rec = self.receta_nueva(medico="marta")
+
+        respuesta = self.guardar(rec)
+        self.assertFalse(respuesta["ok"])
+        self.assertEqual(
+            respuesta["error"], "la receta lleva otro medico distinto de la sesion"
+        )
+
+    # Replay: reenviar la misma receta firmada no la duplica
+    def test_id_repetido(self):
+        rec = self.receta_nueva()
+        firma = self.firmar(rec)
+
+        self.assertTrue(self.guardar(rec, firma=firma)["ok"])
+
+        # Y otra vez tal cual
+        respuesta = self.guardar(rec, firma=firma)
+        self.assertFalse(respuesta["ok"])
+        self.assertEqual(respuesta["error"], "ya existe una receta con ese id")
+
+        # En la BD sigue habiendo una sola
+        total = self.servidor.conn.execute("SELECT COUNT(*) FROM recetas").fetchone()
+        self.assertEqual(total[0], 1)
+
+    # Una receta firmada ayer (bien firmada, todo correcto) no vale hoy
+    def test_emision_antigua(self):
+        rec = self.receta_nueva()
+        rec["fecha_emision"] = (
+            datetime.now(timezone.utc) - timedelta(hours=1)
+        ).isoformat()
+
+        # La firma es correcta sobre esta receta: el rechazo es por la fecha
+        respuesta = self.guardar(rec)
+        self.assertFalse(respuesta["ok"])
+        self.assertEqual(respuesta["error"], "la fecha de emision no es actual")
+
+    # Paciente que no existe: no se guarda una receta al vacio
+    def test_paciente_inexistente(self):
+        rec = self.receta_nueva(paciente="nadie")
+
+        respuesta = self.guardar(rec)
+        self.assertFalse(respuesta["ok"])
+        self.assertEqual(respuesta["error"], "el paciente de la receta no existe")
+
+    # --- Roles (§1.3): quien no puede crear recetas ---
+
+    # Un farmaceutico con su sesion buena intenta crear una receta
+    def test_farmaceutico_no_crea_recetas(self):
+        self.assertTrue(admin.alta_farmaceutico(self.servidor, "farma", CONTRASENA))
+
+        farmacia = Connection(self.servidor, self.publica_servidor)
+        farmacia.enviar(self.servidor.login, username="farma", password=CONTRASENA)
+
+        rec = self.receta_nueva()
+        firma = self.firmar(rec)
+        respuesta = farmacia.enviar(
+            self.servidor.guardar_receta, receta=rec, firma=firma, cert=self.cert_pem
+        )
+
+        self.assertFalse(respuesta["ok"])
+        self.assertEqual(respuesta["error"], "solo un medico puede crear recetas")
+
+    # Ni un paciente
+    def test_paciente_no_crea_recetas(self):
+        ana = Connection(self.servidor, self.publica_servidor)
+        ana.enviar(self.servidor.login, username=USUARIO, password=CONTRASENA)
+
+        rec = self.receta_nueva()
+        firma = self.firmar(rec)
+        respuesta = ana.enviar(
+            self.servidor.guardar_receta, receta=rec, firma=firma, cert=self.cert_pem
+        )
+
+        self.assertFalse(respuesta["ok"])
+
+    # --- Veredicto del farmaceutico (§2.7) ---
+
+    def test_veredicto_farmaceutico(self):
+        rec = self.receta_nueva()
+        self.assertTrue(self.guardar(rec)["ok"])
+
+        # El farmaceutico verifica en SU cliente y manda el resultado
+        self.assertTrue(admin.alta_farmaceutico(self.servidor, "farma", CONTRASENA))
+        farmacia = Connection(self.servidor, self.publica_servidor)
+        farmacia.enviar(self.servidor.login, username="farma", password=CONTRASENA)
+
+        respuesta = farmacia.enviar(
+            self.servidor.veredicto, id=rec["id"], resultado="OK"
+        )
+        self.assertTrue(respuesta["ok"])
+
+        # El veredicto queda en el log con la cadena cuadrando
+        ultima = db.get_log(self.servidor.conn)[-1]
+        self.assertEqual(ultima["usuario"], "farma")
+        self.assertIn("veredicto OK receta " + rec["id"], ultima["evento"])
+        self.assertIsNone(self.servidor.verificar_log())
+
+    # Y un medico no manda veredictos
+    def test_medico_no_manda_veredictos(self):
+        respuesta = self.medico.enviar(
+            self.servidor.veredicto, id="lo-que-sea", resultado="OK"
+        )
+
+        self.assertFalse(respuesta["ok"])
+        self.assertEqual(respuesta["error"], "solo un farmaceutico manda veredictos")
 
 
 if __name__ == "__main__":

@@ -10,6 +10,7 @@ from datetime import datetime, timezone
 from cryptography.exceptions import InvalidTag
 
 from common import protocol, validation
+from common.receta import canonical_json, validate_receta
 from crypto_core import (
     asymmetric,
     certificates,
@@ -39,6 +40,10 @@ MENSAJE_TRUST = (
 MAX_INTENTOS = 5
 SEGUNDOS_BLOQUEO = 5 * 60
 ERROR_LOGIN = "usuario o contraseña incorrectos"
+
+# Recetas (§2.5): la fecha de emision tiene que ser la actual, con este margen
+# de relojes desajustados a ambos lados
+MARGEN_EMISION = 5 * 60
 
 
 # ==================== init: instalar el servidor (una sola vez) ====================
@@ -530,6 +535,124 @@ class Server:
         self._log(self.sesion["usuario"], "historial de " + username)
 
         return self._responder(True, {"recetas": respuesta})
+
+    # ==================== Alta de receta y veredicto (§2.5, §2.7) ====================
+
+    def guardar_receta(self, cifrado: bytes) -> bytes:
+        peticion = self._descifrar(cifrado)
+
+        # Solo un medico crea recetas (§1.3): ni paciente ni farmaceutico
+        if not self._requiere_rol("medico"):
+            return self._responder(False, error="solo un medico puede crear recetas")
+
+        receta = peticion.get("receta")
+        firma_b64 = peticion.get("firma")
+        cert_pem = peticion.get("cert")
+
+        # La firma viaja en base64: JSON no admite bytes (§2.5)
+        if (
+            not isinstance(receta, dict)
+            or not isinstance(firma_b64, str)
+            or not isinstance(cert_pem, str)
+        ):
+            return self._responder(False, error="peticion mal formada")
+
+        try:
+            firma = base64.b64decode(firma_b64)
+        except ValueError:
+            return self._responder(False, error="peticion mal formada")
+
+        # Antes de guardar, las seis comprobaciones de §2.5. Este es el unico
+        # camino: no hay un "comprobar" publico aparte que un cliente
+        # modificado pueda saltarse
+        motivo = self._verificar_receta(receta, firma, cert_pem)
+        if motivo is not None:
+            return self._responder(False, error=motivo)
+
+        # Todo cuadra: cifrada al nombre del paciente y apuntada en el log
+        paciente = db.get_user(self.conn, receta["paciente"])
+        self._guardar_cifrada(receta, firma, paciente["id"], self.sesion["id"])
+        self._log(self.sesion["usuario"], "receta " + receta["id"])
+
+        return self._responder(True)
+
+    def _verificar_receta(self, receta: dict, firma: bytes, cert_pem: str) -> str | None:
+        """Las seis comprobaciones de §2.5. Devuelve el motivo del rechazo, o
+        None si la receta se acepta. Privado: solo lo llama guardar_receta."""
+        # 1. El certificado es de nuestra CA y esta en vigor
+        try:
+            cert = certificates.certificate_from_pem(cert_pem.encode("utf-8"))
+            certificates.verify_certificate(cert, self.ca_cert)
+        except ValueError:
+            return "el certificado no es PEM valido"
+        except certificates.CertificateError as motivo:
+            return "certificado rechazado: " + str(motivo)
+
+        # 2. Es el certificado de ESTA cuenta: el numero de serie tiene que
+        # ser el que hay en la BD para el medico de la sesion. Y la receta
+        # habla del mismo medico y del mismo certificado
+        cert_cuenta = db.get_certificate(self.conn, self.sesion["id"])
+        if cert_cuenta is None:
+            return "tu cuenta no tiene certificado"
+        if str(cert.serial_number) != cert_cuenta["serie"]:
+            return "el certificado no es el de tu cuenta"
+        if receta.get("medico") != self.sesion["usuario"]:
+            return "la receta lleva otro medico distinto de la sesion"
+        if str(receta.get("serie_cert")) != cert_cuenta["serie"]:
+            return "la serie de la receta no coincide con tu certificado"
+
+        # 3. La forma: los nueve campos y las fechas legibles con zona.
+        # Esto va antes de mirar receta["id"] o receta["paciente"], que
+        # podrian ni existir
+        try:
+            validate_receta(receta)
+        except ValueError as motivo:
+            return "receta invalida: " + str(motivo)
+
+        # 4. La firma del medico sobre el JSON canonico. Un solo byte
+        # cambiado (la dosis, por ejemplo) y deja de cuadrar
+        if not asymmetric.check_sign(cert.public_key(), canonical_json(receta), firma):
+            return "firma no valida"
+
+        # 5. El ID no se ha usado ya: reenviar la misma receta no la duplica
+        if db.receta_exists(self.conn, receta["id"]):
+            return "ya existe una receta con ese id"
+
+        # 6. El paciente existe y su rol es paciente
+        paciente = db.get_user(self.conn, receta["paciente"])
+        if paciente is None or paciente["rol"] != "paciente":
+            return "el paciente de la receta no existe"
+
+        # Y la fecha de emision es la actual: una receta antigua no se
+        # reutiliza, con margen para relojes desajustados. La caducidad
+        # posterior a la emision ya la comprobo validate_receta
+        emision = datetime.fromisoformat(receta["fecha_emision"])
+        ahora = datetime.now(timezone.utc)
+        if abs((ahora - emision).total_seconds()) > MARGEN_EMISION:
+            return "la fecha de emision no es actual"
+
+        return None
+
+    def veredicto(self, cifrado: bytes) -> bytes:
+        peticion = self._descifrar(cifrado)
+
+        # Solo el farmaceutico verifica en su cliente y manda el resultado (§2.7)
+        if not self._requiere_rol("farmaceutico"):
+            return self._responder(False, error="solo un farmaceutico manda veredictos")
+
+        id_receta = peticion.get("id")
+        resultado = peticion.get("resultado")
+
+        if not isinstance(id_receta, str) or not isinstance(resultado, str):
+            return self._responder(False, error="peticion mal formada")
+
+        # Quien verifico, que receta y con que resultado, al log encadenado
+        self._log(
+            self.sesion["usuario"],
+            "veredicto " + resultado + " receta " + id_receta,
+        )
+
+        return self._responder(True)
 
 
 # ==================== CLI ====================
