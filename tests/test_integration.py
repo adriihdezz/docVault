@@ -9,6 +9,7 @@ from unittest import mock
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes
 
+from client import pharmacist
 from client.connection import Connection
 from common import protocol, receta
 from crypto_core import asymmetric, certificates
@@ -741,6 +742,144 @@ class TestRecetas(ServidorDePrueba):
 
         self.assertFalse(respuesta["ok"])
         self.assertEqual(respuesta["error"], "solo un farmaceutico manda veredictos")
+
+
+class TestFarmacia(ServidorDePrueba):
+    """pharmacist.verificar_receta: la verificacion local (§2.7).
+
+    No habla con el servidor: consume lo mismo que consumira el CLI, la
+    receta y su firma tal como llegan del historial, contra la CA local.
+    El farmaceutico no se fia del servidor (§4.6)."""
+
+    def setUp(self):
+        super().setUp()
+        # Un medico de pega: su certificado y su clave para firmar
+        self.clave, cert_pem = self.cert_medico("28001")
+        self.cert_pem = cert_pem.decode("utf-8")
+
+    # --- Helpers ---
+
+    def serie(self) -> int:
+        cert = certificates.certificate_from_pem(self.cert_pem.encode("utf-8"))
+        return cert.serial_number
+
+    def receta_nueva(self, **cambios):
+        rec = receta.new_receta(
+            USUARIO,
+            "luisa",
+            self.serie(),
+            "ibuprofeno",
+            "600 mg",
+            "cada 8 horas",
+            (datetime.now(timezone.utc) + timedelta(days=30)).isoformat(),
+        )
+        rec.update(cambios)
+        return rec
+
+    def verificar(self, rec, firma, paciente=USUARIO, ca_cert=None):
+        return pharmacist.verificar_receta(
+            rec,
+            firma,
+            self.cert_pem,
+            ca_cert if ca_cert is not None else self.ca_cert,
+            paciente,
+        )
+
+    # --- Verificaciones que pasan ---
+
+    def test_receta_valida(self):
+        rec = self.receta_nueva()
+        firma = asymmetric.sign(self.clave, receta.canonical_json(rec))
+
+        self.assertEqual(self.verificar(rec, firma), (True, ""))
+
+    # --- Verificaciones que fallan, una por una (§2.7) ---
+
+    # La firma de una receta pegada a otra: ambas validas por separado,
+    # pero la firma no cuadra con lo que viaja
+    def test_firma_de_otra_receta(self):
+        rec_a = self.receta_nueva()
+        firma_a = asymmetric.sign(self.clave, receta.canonical_json(rec_a))
+
+        rec_b = self.receta_nueva()  # mismo medico, otro id: otra receta
+        ok, motivo = self.verificar(rec_b, firma_a)
+
+        self.assertFalse(ok)
+        self.assertEqual(motivo, "firma no valida")
+
+    # Certificado que no estaba en vigor en la fecha de emision: la
+    # receta dice haberse emitido antes de que la CA firmara el titulo
+    def test_cert_no_vigor_en_emision(self):
+        rec = self.receta_nueva()
+        rec["fecha_emision"] = (
+            datetime.now(timezone.utc) - timedelta(days=1)
+        ).isoformat()
+        firma = asymmetric.sign(self.clave, receta.canonical_json(rec))
+
+        ok, motivo = self.verificar(rec, firma)
+
+        self.assertFalse(ok)
+        self.assertIn("aún no válido", motivo)
+
+    # La serie de la receta no es la del certificado presentado
+    def test_serie_distinta_del_cert(self):
+        rec = self.receta_nueva(serie_cert=42)
+        firma = asymmetric.sign(self.clave, receta.canonical_json(rec))
+
+        ok, motivo = self.verificar(rec, firma)
+
+        self.assertFalse(ok)
+        self.assertEqual(motivo, "la serie de la receta no coincide con el certificado")
+
+    # La receta es de otro paciente distinto del que se pidio
+    def test_receta_de_otro_paciente(self):
+        rec = self.receta_nueva()
+        firma = asymmetric.sign(self.clave, receta.canonical_json(rec))
+
+        ok, motivo = self.verificar(rec, firma, paciente="luis")
+
+        self.assertFalse(ok)
+        self.assertEqual(motivo, "la receta es de otro paciente")
+
+    # La dosis se cambia despues de firmar: misma historia que en el
+    # servidor (prueba negativa 2), pero contada por el farmaceutico
+    def test_dosis_cambiada_tras_firmar(self):
+        rec = self.receta_nueva()
+        firma = asymmetric.sign(self.clave, receta.canonical_json(rec))
+
+        rec["dosis"] = "800 mg"
+        ok, motivo = self.verificar(rec, firma)
+
+        self.assertFalse(ok)
+        self.assertEqual(motivo, "firma no valida")
+
+    # Certificado de otra CA: el titulo no lo firmo esta notaria. La CA
+    # falsa lleva SU nombre, que es el caso de "emisor desconocido"; si
+    # usase el nombre de la nuestra, caeria en "firma no valida"
+    def test_cert_de_otra_ca(self):
+        otra_key, _ = asymmetric.generate_private_public_key()
+        otro_ca = certificates.create_ca_certificate(otra_key, nombre="CA Malvada")
+
+        rec = self.receta_nueva()
+        firma = asymmetric.sign(self.clave, receta.canonical_json(rec))
+
+        ok, motivo = self.verificar(rec, firma, ca_cert=otro_ca)
+
+        self.assertFalse(ok)
+        self.assertIn("emisor desconocido", motivo)
+
+    # Receta bien firmada cuyo plazo ya vencio
+    def test_receta_caducada(self):
+        rec = self.receta_nueva()
+        rec["fecha_caducidad"] = (
+            datetime.now(timezone.utc) - timedelta(hours=1)
+        ).isoformat()
+        firma = asymmetric.sign(self.clave, receta.canonical_json(rec))
+
+        ok, motivo = self.verificar(rec, firma)
+
+        self.assertFalse(ok)
+        self.assertEqual(motivo, "receta caducada")
 
 
 if __name__ == "__main__":
