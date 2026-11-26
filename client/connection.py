@@ -1,5 +1,31 @@
+import getpass
+import os
+
 from common import protocol
 from crypto_core import asymmetric, channel
+
+# El ancla de confianza: la publica del server copiada a mano al instalar (§2.1)
+RUTA_CLAVE_SERVIDOR = os.path.join("client", "trust", "server_public.pem")
+
+
+# Leo la publica del server de client/trust/; si falta o esta mal, aviso y devuelvo None
+def leer_clave_servidor():
+    # Si no esta el fichero, digo como arreglarlo y no sigo
+    if not os.path.exists(RUTA_CLAVE_SERVIDOR):
+        print(f"No encuentro la clave publica del servidor en {RUTA_CLAVE_SERVIDOR}")
+        print("Copia server/data/server_public.pem en client/trust/")
+        return None
+
+    # Lo leo en binario: public_key_from_pem quiere bytes
+    with open(RUTA_CLAVE_SERVIDOR, "rb") as f:
+        contenido = f.read()
+
+    # Paso el PEM a objeto; si esta vacio o corrupto salta ValueError
+    try:
+        return asymmetric.public_key_from_pem(contenido)
+    except ValueError:
+        print(f"El fichero {RUTA_CLAVE_SERVIDOR} no es una clave publica valida")
+        return None
 
 
 class Connection:
@@ -44,3 +70,28 @@ class Connection:
 
         # Paso los bytes a dict y lo devuelvo: {ok, datos, error}
         return protocol.decode(respuesta)
+
+
+# Hago login y compruebo que el rol es el de esta CLI; devuelvo el usuario si hay sesion, si no None
+def login(conn, server, rol_esperado: str) -> str | None:
+    # Pido usuario y contraseña; la contraseña no se ve al escribirla
+    username = input("Usuario: ")
+    password = getpass.getpass("Contraseña: ")
+
+    # Lo mando por el canal: enviar cifra, llama al server y descifra
+    respuesta = conn.enviar(server.login, username=username, password=password)
+
+    # No me deja: enseño el error del server y no hay sesion
+    if not respuesta["ok"]:
+        print(f"Error: {respuesta['error']}")
+        return None
+
+    # Me deja pero no es mi rol: cierro su sesion en el server para no dejarla abierta
+    rol = respuesta["datos"]["rol"]
+    if rol != rol_esperado:
+        conn.enviar(server.logout)
+        print(f"Esta cuenta es de {rol}, no se puede usar en esta CLI")
+        return None
+
+    # Me deja y es mi rol: devuelvo el usuario, crear_receta lo necesita para el campo medico
+    return username
