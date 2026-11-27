@@ -97,7 +97,7 @@ def chain_hmac(key: bytes, entry: bytes, previous_hmac: bytes) -> bytes:
     """HMAC encadenado de una entrada del log (§4.4):
     hmac_i = HMAC(K, entrada_i || hmac_{i-1})
 
-    La entrada es id || fecha || usuario || evento; quien llama decide como
+    La entrada es fecha || usuario || evento; quien llama decide como
     juntar los campos. Al incluir el hmac anterior, un cambio en una entrada
     rompe tambien todos los hmac posteriores (detecta borrados e inserciones
     en medio, no solo modificaciones).

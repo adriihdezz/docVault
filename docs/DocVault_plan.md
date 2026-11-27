@@ -221,7 +221,7 @@ La verificación de identidad de médicos y farmacéuticos se realiza de forma p
 - **Algoritmo:** HMAC-SHA256 (implementación propia sobre `hashlib`, según el RFC 2104: didáctica y difícil de hacer mal).
 - **Uso:** protege el log de accesos y eventos frente a manipulaciones: modificar, borrar o insertar entradas. Las recetas no lo necesitan, porque ya las protege el tag de AES-GCM con su AAD (sección 4.2).
 - **Clave (decidida): derivada, no un secreto adicional.** La clave HMAC se deriva del secreto maestro del servidor con HKDF-SHA256 usando `info="log-hmac"`. La separación de dominio en la derivación garantiza que sea distinta de cualquier otra clave del sistema aunque provenga del mismo secreto raíz. Reduce el número de secretos que custodiar y es defendible criptográficamente frente a "cada clave debe generarse aleatoria": la aleatoriedad está en el secreto raíz y la separación en HKDF.
-- **Encadenamiento:** cada entrada de log incluye el HMAC de la anterior, para detectar también borrados e inserciones en medio del registro: `hmac_i = HMAC(clave, id ‖ fecha ‖ usuario ‖ evento ‖ hmac_{i-1})`, con `hmac_0` = 32 bytes a cero para la primera entrada. Sus límites están en la sección 8.
+- **Encadenamiento:** cada entrada de log incluye el HMAC de la anterior, para detectar también borrados e inserciones en medio del registro: `hmac_i = HMAC(clave, fecha ‖ usuario ‖ evento ‖ hmac_{i-1})`, con `hmac_0` = 32 bytes a cero para la primera entrada. El `id` de la fila no entra en el HMAC: el orden ya lo fija el encadenamiento, porque cada entrada depende de la anterior. Sus límites están en la sección 8.
 
 #### 4.5 Intercambio de claves (canal seguro cliente-servidor)
 
