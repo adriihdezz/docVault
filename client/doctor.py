@@ -2,6 +2,7 @@
 
 import base64
 import getpass
+import logging
 import os
 import sys
 from datetime import datetime, timedelta, timezone
@@ -19,6 +20,8 @@ CARPETA_DATA = os.path.join("client", "data")
 RUTA_KEYSTORE = os.path.join(CARPETA_DATA, "medico_keystore.json")
 RUTA_CSR = os.path.join(CARPETA_DATA, "medico.csr")
 RUTA_CERT = os.path.join(CARPETA_DATA, "medico_cert.pem")
+
+logger = logging.getLogger("docvault.client")
 
 
 # Genero en local las claves del medico, su keystore y la CSR para la CA; nada pasa por el server
@@ -48,9 +51,11 @@ def alta_medico():
     if not key_manager.save_keystore(RUTA_KEYSTORE, privada, frase):
         print(f"No he podido guardar el keystore en {RUTA_KEYSTORE}")
         return
+    logger.debug("par de claves ECDSA P-256 generado y keystore cifrado con AES-256-GCM, clave derivada con Argon2id")
 
     # Creo la CSR (ya va firmada con mi privada: prueba de posesion) y la escribo en PEM
     csr = certificates.create_csr(privada, nombre, colegiado)
+    logger.debug("CSR creada y firmada con ECDSA P-256 y SHA-256")
     with open(RUTA_CSR, "wb") as f:
         f.write(certificates.to_pem(csr))
 
@@ -104,6 +109,7 @@ def crear_receta(conn, server, usuario: str):
 
     # Firmo el JSON canonico: los mismos bytes que verificaran el server y el farmaceutico
     firma = asymmetric.sign(privada, receta.canonical_json(nueva))
+    logger.debug("receta firmada: ECDSA P-256 (clave de 256 bits) con SHA-256")
 
     # Mando receta, firma en base64 (JSON no admite bytes) y certificado en texto
     respuesta = conn.enviar(

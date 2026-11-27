@@ -1,8 +1,11 @@
 import getpass
+import logging
 import os
 
 from common import protocol
 from crypto_core import asymmetric, channel
+
+logger = logging.getLogger("docvault.client")
 
 # El ancla de confianza: la publica del server copiada a mano al instalar (§2.1)
 RUTA_CLAVE_SERVIDOR = os.path.join("client", "trust", "server_public.pem")
@@ -54,6 +57,7 @@ class Connection:
 
         # Monto mi canal (lado cliente) y lo guardo
         self.canal = channel.client_channel(claves)
+        logger.debug("handshake verificado: ECDH P-256, firma ECDSA P-256 con SHA-256, claves de sesion con HKDF-SHA256")
 
     def enviar(self, metodo_servidor, **datos) -> dict:
         # Paso los datos (dict) a bytes
@@ -61,12 +65,14 @@ class Connection:
 
         # Cifro esos bytes con mi canal
         cifrado = self.canal.encrypt_message(peticion)
+        logger.debug("peticion cifrada: AES-256-GCM con clave de 256 bits")
 
         # Llamo al metodo del server con el cifrado y me quedo con lo que devuelve
         respuesta_cifrada = metodo_servidor(cifrado)
 
         # Descifro la respuesta con mi canal: si esta repetida o tocada, salta el error
         respuesta = self.canal.decrypt_message(respuesta_cifrada)
+        logger.debug("respuesta descifrada: AES-256-GCM con clave de 256 bits")
 
         # Paso los bytes a dict y lo devuelvo: {ok, datos, error}
         return protocol.decode(respuesta)

@@ -8,6 +8,7 @@ motivo y manda el veredicto al servidor, que lo apunta en el log encadenado.
 """
 
 import base64
+import logging
 import os
 import sys
 from datetime import datetime, timezone
@@ -21,6 +22,8 @@ from server.server import RUTA_DB, Server
 # La CA del farmaceutico, copiada a client/trust/ al instalar (§6): con ella
 # verifica los certificados de los medicos, sin pasar por el servidor
 RUTA_CERT_CA = os.path.join("client", "trust", "ca_cert.pem")
+
+logger = logging.getLogger("docvault.client")
 
 
 # ==================== Verificacion local (§2.7) ====================
@@ -80,6 +83,7 @@ def verificar_receta(
         cert.public_key(), canonical_json(receta), firma
     ):
         return False, "firma no valida"
+    logger.debug("firma de la receta verificada: ECDSA P-256 con SHA-256")
 
     # Y la receta sigue en vigor hoy, aunque el certificado haya caducado
     try:
