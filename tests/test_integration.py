@@ -7,6 +7,7 @@ from datetime import datetime, timedelta, timezone
 from unittest import mock
 
 from cryptography import x509
+from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives import hashes
 
 from client import pharmacist
@@ -742,6 +743,45 @@ class TestRecetas(ServidorDePrueba):
 
         self.assertFalse(respuesta["ok"])
         self.assertEqual(respuesta["error"], "solo un farmaceutico manda veredictos")
+
+    # Mando dos veces el mismo cifrado a guardar_receta
+    def test_receta_reenviada_replay(self):
+        rec = self.receta_nueva()
+        peticion = protocol.encode(
+            {"receta": rec, "firma": self.firmar(rec), "cert": self.cert_pem}
+        )
+
+        # Cifro con el canal del medico
+        cifrado = self.medico.canal.encrypt_message(peticion)
+
+        # La primera vez entra
+        self.servidor.guardar_receta(cifrado)
+
+        # La copia, no
+        with self.assertRaises(ReplayError):
+            self.servidor.guardar_receta(cifrado)
+
+        # Compruebo que solo hay una receta
+        ana_id = db.get_user(self.servidor.conn, USUARIO)["id"]
+        self.assertEqual(len(db.get_recetas_by_paciente(self.servidor.conn, ana_id)), 1)
+
+    # Cambio un byte del tag antes de mandarlo
+    def test_receta_manipulada_en_el_canal(self):
+        rec = self.receta_nueva()
+        peticion = protocol.encode(
+            {"receta": rec, "firma": self.firmar(rec), "cert": self.cert_pem}
+        )
+        cifrado = self.medico.canal.encrypt_message(peticion)
+
+        # Cambio el ultimo byte
+        manipulado = bytearray(cifrado)
+        manipulado[-1] ^= 0x01
+
+        with self.assertRaises(InvalidTag):
+            self.servidor.guardar_receta(bytes(manipulado))
+
+        # Compruebo que la receta no se guardo
+        self.assertFalse(db.receta_exists(self.servidor.conn, rec["id"]))
 
     # --- Juntos: el flujo completo de principio a fin (§2) ---
 
