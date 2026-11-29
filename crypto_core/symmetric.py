@@ -8,7 +8,7 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 
 def generate_key() -> bytes:
-    """Genera la clave"""
+    """Genera una clave aleatoria de 256 bits: la DEK con la que se cifran las recetas."""
     return AESGCM.generate_key(bit_length=256)
 
 

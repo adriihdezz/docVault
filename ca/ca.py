@@ -28,7 +28,7 @@ MENSAJE_TRUST = (
 
 # Crea el par de claves de la CA, guarda la privada en su keystore con frase
 # de paso y escribe su certificado autofirmado. Devuelve False si ya habia
-# una CA: regenerarla de encima invalidaria todos los medicos ya emitidos,
+# una CA: regenerarla invalidaria todos los certificados ya emitidos,
 # asi que eso se hace a mano y a conciencia
 def init_ca(
     keystore_path: str, cert_path: str, passphrase: str, **argon_params

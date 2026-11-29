@@ -104,7 +104,10 @@ def unprotect_private_key(blob: dict, kek: bytes) -> ec.EllipticCurvePrivateKey:
 
 
 def derive_master_secret(master_password: str, salt: bytes, **argon_params) -> bytes:
-    # a partir de la password saco el secreto del servidor
+    # Entre la password y las claves hay un secreto intermedio: HKDF quiere
+    # un secreto uniforme, y asi la password maestra nunca se usa tal cual
+    # en ningun sitio (una password corta y una clave de 32 bytes no son lo
+    # mismo para un KDF)
     secreto = hashing.derive_key_from_password(master_password, salt, **argon_params)
     return secreto
 

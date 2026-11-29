@@ -121,7 +121,7 @@ def verify_chain(key: bytes, entries: list[tuple[bytes, bytes]]) -> int | None:
     return None
 
 
-# La llamare x veces, donde x es el numero de claves que derivo de la password maestra
+# Se llama una vez por clave a derivar: cada llamada crea su instancia de HKDF
 def hkdf_derive(
     secret: bytes, salt: bytes | None, info: bytes, length: int = 32
 ) -> bytes:

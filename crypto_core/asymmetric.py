@@ -14,17 +14,21 @@ from cryptography.hazmat.primitives.serialization import (
 def generate_private_public_key() -> tuple[
     ec.EllipticCurvePrivateKey, ec.EllipticCurvePublicKey
 ]:
-    # Genero la clave privada
+    # La clave privada de la curva P-256 (SECP256R1): la curva de todo el
+    # proyecto, con 128 bits de seguridad y firmas cortas
     private_key: ec.EllipticCurvePrivateKey = ec.generate_private_key(ec.SECP256R1())
 
-    # Genero la clave publica
+    # La publica se deriva de la privada: es el mismo par, no dos claves sueltas
     public_key: ec.EllipticCurvePublicKey = private_key.public_key()
 
     return (private_key, public_key)
 
 
 def sign(private_key: ec.EllipticCurvePrivateKey, message: bytes) -> bytes:
-    # Genero la firma (el hash y el numero randonm se calculan internamente)
+    # Firma ECDSA: la libreria hashea con SHA-256 y saca un k aleatorio
+    # distinto por firma. Por eso firmar dos veces el mismo mensaje da dos
+    # firmas distintas... y las dos validas: lo que se verifica es el
+    # mensaje, no que la firma sea siempre igual
     message_sign: bytes = private_key.sign(message, ec.ECDSA(hashes.SHA256()))
     return message_sign
 
@@ -46,7 +50,9 @@ def check_sign(
 def calculate_shared_secret(
     private_key: ec.EllipticCurvePrivateKey, public_key: ec.EllipticCurvePublicKey
 ) -> bytes:
-    # Ya conozco la curva y el punto generador G (estan en el objeto EllipticCurvePublicKey)
+    # ECDH: mi privada por el punto publico del otro lado. Los dos hacen lo
+    # mismo con sus claves cruzadas y llegan al mismo secreto, que nunca
+    # viaja: solo viajan las publicas
     secret = private_key.exchange(ec.ECDH(), public_key)
     return secret
 
@@ -54,7 +60,9 @@ def calculate_shared_secret(
 # =================================================
 
 
-# Funcion para pasar por el socket, almacenar y firmar
+# La publica en 65 bytes SEC1 sin comprimir: tamano fijo para las
+# concatenaciones del handshake (punto 65 || nonce 32), y tal como viaja
+# entre Connection y el servidor
 def public_key_to_bytes(public_key: ec.EllipticCurvePublicKey) -> bytes:
     bytes_public_key = public_key.public_bytes(
         encoding=Encoding.X962, format=PublicFormat.UncompressedPoint

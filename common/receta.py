@@ -1,6 +1,7 @@
-"""Receta: campos, creacion, validacion y JSON canonico
-La receta es un diccionario normal viaja siempre como JSON y asi lo que se firma,
-lo que viaja y lo que se guarda es lo mismo, sin conversiones.
+"""Receta: campos, creacion, validacion y JSON canonico.
+
+La receta es un diccionario normal y viaja siempre como JSON, y asi lo que
+se firma, lo que viaja y lo que se guarda es lo mismo, sin conversiones.
 La firma NO es un campo de la receta: va al lado, {receta, firma}
 """
 

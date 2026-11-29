@@ -227,7 +227,7 @@ class Server:
         # Derivo las claves de sesion: secreto, random del cliente y random del servidor
         claves = channel.derive_session_keys(secreto, n_c, n_s)
 
-        # Monti el canal del servidor con esas claves y guardarlo
+        # Monto el canal del servidor con esas claves y lo guardo
         self.canal = channel.server_channel(claves)
 
         logger.debug(
@@ -288,7 +288,6 @@ class Server:
             return self._responder(False, error="peticion mal formada")
 
         # Compruebo el nombre
-
         if not validation.check_username(username):
             return self._responder(
                 False,
